@@ -1,0 +1,200 @@
+<div class="dashboard">
+  <!-- 左侧：监控预览区 -->
+  <div class="panel-left">
+    <div class="tech-card camera-panel">
+      <div class="panel-header">
+        <div class="panel-title">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#00ccff" stroke-width="2">
+            <polygon points="23,7 16,12 23,17"/>
+            <rect x="1" y="5" width="15" height="14" rx="2" fill="none" stroke="#00ccff"/>
+          </svg>
+          <span>实时监控画面</span>
+          <span class="live-badge">● LIVE</span>
+        </div>
+        <div class="camera-info">
+          <span>CAM: DS-2CD1345V2-LA | 192.168.0.15</span>
+          <span class="rtsp-status" [class.connected]="rtspConnected" [class.disconnected]="!rtspConnected">
+            {{ rtspConnected ? '● RTSP' : '○ RTSP' }}
+          </span>
+          <span class="rtsp-status" [class.connected]="hikDeviceConnected" [class.disconnected]="!hikDeviceConnected">
+            {{ hikDeviceConnected ? '● DS-K1T341M' : '○ DS-K1T341M' }}
+          </span>
+        </div>
+      </div>
+
+      <div class="camera-viewport">
+        <!-- MJPEG 流模式（实时流或调试画面） -->
+        <img *ngIf="streamMode === 'mjpeg'"
+             [src]="currentStreamUrl"
+             [alt]="showDebugView ? '调试画面' : '监控画面 MJPEG'"
+             class="camera-feed" />
+        <!-- 快照轮询模式 -->
+        <img *ngIf="streamMode === 'snapshot'"
+             [src]="cameraUrl"
+             alt="监控画面"
+             class="camera-feed"
+             (error)="refreshCamera()" />
+        <!-- 扫描线动画 -->
+        <div class="scan-line"></div>
+        <!-- HUD 叠加层 -->
+        <div class="hud-overlay">
+          <div class="hud-corner top-left"></div>
+          <div class="hud-corner top-right"></div>
+          <div class="hud-corner bottom-left"></div>
+          <div class="hud-corner bottom-right"></div>
+        </div>
+        <!-- 底部工具栏 -->
+        <div class="camera-toolbar">
+          <div class="stream-toggle" (click)="toggleStreamMode()" title="切换流模式">
+            {{ streamMode === 'mjpeg' ? 'MJPEG' : 'SNAP' }}
+          </div>
+          <div class="stream-toggle debug-toggle"
+               [class.active]="showDebugView"
+               (click)="toggleDebugView()" title="显示/隐藏检测ROI标注">
+            {{ showDebugView ? 'DEBUG:ON' : 'DEBUG' }}
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 右侧：控制面板区 -->
+  <div class="panel-right">
+    <!-- 门禁状态卡片 -->
+    <div class="tech-card status-panel">
+      <div class="panel-header">
+        <div class="panel-title">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#00ccff" stroke-width="2">
+            <rect x="3" y="3" width="18" height="18" rx="2"/>
+            <circle cx="15" cy="12" r="2"/>
+            <line x1="7" y1="12" x2="11" y2="12"/>
+          </svg>
+          <span>门禁状态</span>
+        </div>
+      </div>
+
+      <div class="door-status-display">
+        <!-- 门禁动画指示器 -->
+        <div class="door-indicator" [class.door-open]="doorStatus?.is_open">
+          <div class="door-icon-container">
+            <!-- 门框 -->
+            <div class="door-frame">
+              <!-- 门扇 -->
+              <div class="door-leaf" [class.open]="doorStatus?.is_open">
+                <div class="door-handle" *ngIf="!doorStatus?.is_open"></div>
+              </div>
+              <!-- 状态灯 -->
+              <div class="status-light" [class.green]="doorStatus?.is_open" [class.red]="!doorStatus?.is_open"></div>
+            </div>
+          </div>
+          <div class="door-status-text">
+            <span class="status-label" [class.text-open]="doorStatus?.is_open">
+              {{ doorStatus?.is_open ? '门已开启' : '门已关闭' }}
+            </span>
+            <span class="status-id">{{ doorStatus?.door_name || '--' }} | {{ doorStatus?.door_id || '--' }}</span>
+          </div>
+        </div>
+
+        <!-- 最近操作 -->
+        <div class="last-action" *ngIf="doorStatus?.last_action_time">
+          <span class="action-label">最近操作：</span>
+          <span class="action-value">{{ formatTime(doorStatus?.last_action_time) }}</span>
+        </div>
+
+        <!-- 视觉检测状态 -->
+        <div class="visual-detection">
+          <div class="visual-header">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#00ccff" stroke-width="2">
+              <circle cx="12" cy="12" r="3"/>
+              <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/>
+            </svg>
+            <span>视觉检测</span>
+            <button class="btn-reset" (click)="resetDetector()" title="重新校准">↻</button>
+          </div>
+          <div class="visual-indicator" [class.detected-open]="visualDetected">
+            <span class="vis-dot"></span>
+            <span>{{ visualDetected ? '检测到门已开' : '检测到门已关' }}</span>
+            <span class="confidence-text">({{ (visualConfidence * 100).toFixed(0) }}%)</span>
+          </div>
+
+          <!-- 五项子评分条 -->
+          <div class="score-bars">
+            <div class="score-row" *ngFor="let key of scoreKeys">
+              <span class="score-label">{{ scoreLabels[key] }}</span>
+              <div class="score-track">
+                <div class="score-fill"
+                     [style.width.%]="scores[key] * 100"
+                     [style.background]="scoreColor(key, scores[key])"></div>
+              </div>
+              <span class="score-val">{{ (scores[key] * 100).toFixed(0) }}</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 控制按钮 -->
+    <div class="control-buttons">
+      <button
+        class="tech-btn btn-open"
+        (click)="openDoor()"
+        [disabled]="loading">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <rect x="3" y="5" width="18" height="14" rx="2"/>
+          <line x1="12" y1="5" x2="12" y2="19"/>
+          <polyline points="8,12 12,8 16,12"/>
+        </svg>
+        开 门
+      </button>
+    </div>
+
+    <!-- 统计数据面板 -->
+    <div class="tech-card stats-panel">
+      <div class="panel-header">
+        <div class="panel-title">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#00ccff" stroke-width="2">
+            <polyline points="22,12 18,12 15,21 9,3 6,12 2,12"/>
+          </svg>
+          <span>开门统计</span>
+        </div>
+      </div>
+      <div class="stats-content">
+        <div class="today-count">
+          <span class="today-label">今日开门</span>
+          <span class="today-number">{{ todayOpens }}</span>
+          <span class="today-unit">次</span>
+        </div>
+        <div class="chart-container">
+          <canvas id="weeklyChart"></canvas>
+        </div>
+        <div class="chart-label">近 7 天趋势</div>
+      </div>
+    </div>
+
+    <!-- 日志面板 -->
+    <div class="tech-card log-panel">
+      <div class="panel-header">
+        <div class="panel-title">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#00ccff" stroke-width="2">
+            <polyline points="16,3 21,3 21,8"/>
+            <line x1="4" y1="20" x2="21" y2="3"/>
+            <polyline points="21,16 21,21 16,21"/>
+            <line x1="15" y1="15" x2="21" y2="21"/>
+            <line x1="4" y1="4" x2="9" y2="9"/>
+          </svg>
+          <span>操作日志</span>
+        </div>
+      </div>
+
+      <div class="log-list">
+        <div class="log-item" *ngFor="let log of logs; let i = index" [style.animationDelay]="i * 0.05 + 's'">
+          <span class="log-time">{{ log.time }}</span>
+          <span class="log-action">{{ log.action }}</span>
+        </div>
+        <div class="log-empty" *ngIf="logs.length === 0">
+          暂无操作记录
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
