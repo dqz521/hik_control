@@ -116,13 +116,14 @@ door_state = {
     "camera_url": "/api/camera/live",
     "visual_detected": False,
     "visual_confidence": 0.0,
-    "scores": {                     # 六项子评分
+    "scores": {                     # 七项子评分（含夜晚模式标识）
         "seam": 0.0,
         "motion": 0.0,
         "diff": 0.0,
         "variance": 0.0,
         "edge": 0.0,
         "panel": 0.0,
+        "night": 0.0,
     },
 }
 
@@ -248,6 +249,8 @@ def rtsp_capture_loop():
                 door_state["visual_detected"] = bool(is_open_visual)
                 door_state["visual_confidence"] = round(float(confidence), 2)
                 door_state["scores"] = scores
+                # 统一门状态：is_open 跟随视觉检测结果
+                door_state["is_open"] = bool(is_open_visual)
 
                 # ---- 记录开门事件（视觉检测状态变化）----
                 record_door_event()
@@ -306,9 +309,10 @@ def overlay_hud(frame):
     cv2.putText(frame, f"TODAY: {today_opens} opens", (10, h - 80),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 1, cv2.LINE_AA)
 
-    # 门禁状态
-    status = "OPEN" if door_state["is_open"] else "CLOSED"
-    color = (0, 255, 100) if door_state["is_open"] else (255, 50, 50)
+    # 门禁状态（统一使用视觉检测结果）
+    vis_detected = door_state.get("visual_detected", False)
+    status = "OPEN" if vis_detected else "CLOSED"
+    color = (0, 255, 100) if vis_detected else (255, 50, 50)
     cv2.putText(frame, f"DOOR: {status}", (w - 180, 25),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv2.LINE_AA)
 
@@ -670,6 +674,25 @@ def start_mqtt():
 
 
 # ============================================================
+# 静态文件托管（生产环境托管 Angular 前端）
+# ============================================================
+from flask import send_from_directory
+import os as _os
+
+# 前端构建产物目录（Angular 17+ 输出到 dist/browser）
+_FRONTEND_DIR = _os.path.join(_os.path.dirname(__file__), "..", "frontend", "dist", "browser")
+
+
+@app.route("/", defaults={"path": ""})
+@app.route("/<path:path>")
+def serve_frontend(path):
+    """托管 Angular 前端静态文件，支持 SPA 路由回退"""
+    if path and _os.path.exists(_os.path.join(_FRONTEND_DIR, path)):
+        return send_from_directory(_FRONTEND_DIR, path)
+    return send_from_directory(_FRONTEND_DIR, "index.html")
+
+
+# ============================================================
 # 启动服务
 # ============================================================
 if __name__ == "__main__":
@@ -697,4 +720,4 @@ if __name__ == "__main__":
     # 启动 MQTT 客户端
     start_mqtt()
 
-    socketio.run(app, host="0.0.0.0", port=5000, debug=True)
+    socketio.run(app, host="0.0.0.0", port=10110, debug=False, allow_unsafe_werkzeug=True)

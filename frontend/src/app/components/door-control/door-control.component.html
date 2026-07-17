@@ -74,22 +74,22 @@
       </div>
 
       <div class="door-status-display">
-        <!-- 门禁动画指示器 -->
-        <div class="door-indicator" [class.door-open]="doorStatus?.is_open">
+        <!-- 门禁动画指示器（跟随视觉检测状态） -->
+        <div class="door-indicator" [class.door-open]="visualDetected">
           <div class="door-icon-container">
             <!-- 门框 -->
             <div class="door-frame">
               <!-- 门扇 -->
-              <div class="door-leaf" [class.open]="doorStatus?.is_open">
-                <div class="door-handle" *ngIf="!doorStatus?.is_open"></div>
+              <div class="door-leaf" [class.open]="visualDetected">
+                <div class="door-handle" *ngIf="!visualDetected"></div>
               </div>
               <!-- 状态灯 -->
-              <div class="status-light" [class.green]="doorStatus?.is_open" [class.red]="!doorStatus?.is_open"></div>
+              <div class="status-light" [class.green]="visualDetected" [class.red]="!visualDetected"></div>
             </div>
           </div>
           <div class="door-status-text">
-            <span class="status-label" [class.text-open]="doorStatus?.is_open">
-              {{ doorStatus?.is_open ? '门已开启' : '门已关闭' }}
+            <span class="status-label" [class.text-open]="visualDetected">
+              {{ visualDetected ? '门已开启' : '门已关闭' }}
             </span>
             <span class="status-id">{{ doorStatus?.door_name || '--' }} | {{ doorStatus?.door_id || '--' }}</span>
           </div>

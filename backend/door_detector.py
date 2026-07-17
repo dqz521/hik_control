@@ -41,6 +41,10 @@ class GlassDoorDetector:
         self.prev_left_roi = None
         self.prev_right_roi = None
 
+        # 夜晚灰阶模式检测
+        self.night_mode = False              # 当前是否为夜晚灰阶模式
+        self.night_mode_history = deque(maxlen=15)  # 15帧平滑确认
+
     def reset_calibration(self):
         """重置校准参考帧"""
         self.reference_frame = None
@@ -49,6 +53,8 @@ class GlassDoorDetector:
         self.prev_gap_roi = None
         self.prev_left_roi = None
         self.prev_right_roi = None
+        self.night_mode = False
+        self.night_mode_history.clear()
 
     def detect(self, frame):
         """
@@ -102,19 +108,31 @@ class GlassDoorDetector:
         motion_score = self._motion_score(gap_roi)
 
         # ---- 方法6: 门扇白色块检测（左+右门扇）----
-        # 关门时玻璃门扇上有大量白色反光块，开门后门扇移开→白色块消失
-        # 直接检测白色像素比例，不依赖参考帧
         door_panel_score = self._door_panel_disappear_score(
             left_roi, right_roi)
 
-        # 综合评分（六项加权）
-        # 黑线 45% | 门扇白色块消失 35% | 其余四项 40%
-        raw_score = ((1.0 - seam_score) * 0.45 +
-                     door_panel_score * 0.35 +
-                     motion_score * 0.05 +
-                     diff_score * 0.05 +
-                     variance_score * 0.05 +
-                     (1.0 - edge_score) * 0.05)
+        # ---- 检测是否为夜晚灰阶模式 ----
+        is_night = self._detect_night_mode(frame)
+
+        # ==== 根据模式选择评分公式 ====
+        if is_night:
+            # 夜晚灰阶模式：门缝黑线和边缘判断权重大大提高
+            # 开门时：门扇间出现深色缝隙(seam高)，背景边缘增多(edge相对高)
+            # 关门时：均匀灰阶门面，seam和edge都极低
+            edge_night = min(edge_score / 0.30, 1.0)  # 放大边缘信号
+            raw_score = ((1-seam_score) * 0.45 +
+                         (1-edge_night) * 0.40 +
+                         motion_score * 0.05 +
+                         diff_score * 0.05 +
+                         variance_score * 0.05)
+        else:
+            # 白天模式：原有六项加权
+            raw_score = ((1.0 - seam_score) * 0.35 +
+                         door_panel_score * 0.25 +
+                         motion_score * 0.10 +
+                         diff_score * 0.10 +
+                         variance_score * 0.05 +
+                         (1.0 - edge_score) * 0.15)
 
         # 历史平滑
         self.score_history.append(raw_score)
@@ -159,10 +177,16 @@ class GlassDoorDetector:
             cv2.putText(debug_frame, "CALIBRATING...", (w//2-80, 60),
                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 200, 255), 2)
 
+        # 夜晚模式标识
+        if self.night_mode:
+            cv2.putText(debug_frame, "NIGHT MODE", (10, 60),
+                       cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 150, 255), 1, cv2.LINE_AA)
+
         return (bool(self.is_open), float(self.confidence), debug_frame,
                 {"seam": float(seam_score), "motion": float(motion_score),
                  "diff": float(diff_score), "variance": float(variance_score),
-                 "edge": float(edge_score), "panel": float(door_panel_score)})
+                 "edge": float(edge_score), "panel": float(door_panel_score),
+                 "night": 1.0 if self.night_mode else 0.0})
 
     def _get_rois(self, w, h):
         """根据画面尺寸计算旋转 ROI 参数 (cx, cy, rw, rh, angle)"""
@@ -415,3 +439,43 @@ class GlassDoorDetector:
         # 综合：白色块检测（80%）+ 运动加成（20%），上限 1.0
         score = base_score * 0.8 + motion_bonus * 0.2
         return min(score, 1.0)
+
+    def _detect_night_mode(self, frame):
+        """
+        夜晚灰阶模式检测 —— 判断当前画面是否为无补光的灰阶画面
+        
+        算法：
+        1. 计算画面整体饱和度（HSV S通道均值）
+        2. 计算 BGR 三通道的标准差比值（灰阶时三通道值接近）
+        3. 饱和度极低 + 通道差异小 → 夜晚灰阶模式
+        4. 15帧历史平滑避免误判
+        
+        返回: True=夜晚灰阶模式, False=白天模式
+        """
+        if frame is None or frame.size == 0:
+            return self.night_mode  # 保持之前状态
+
+        h, w = frame.shape[:2]
+        # 缩放画面加速计算
+        small = cv2.resize(frame, (w // 4, h // 4))
+
+        # 方法1: HSV 饱和度均值
+        hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+        sat_mean = np.mean(hsv[:, :, 1])  # S 通道均值
+
+        # 方法2: BGR 三通道均值差异（灰阶时 B≈G≈R）
+        b_mean = np.mean(small[:, :, 0])
+        g_mean = np.mean(small[:, :, 1])
+        r_mean = np.mean(small[:, :, 2])
+        # 三通道标准差 → 越小越接近灰阶
+        channel_std = np.std([b_mean, g_mean, r_mean])
+
+        # 灰阶判断：饱和度<10 且 通道差异<5
+        is_gray = (sat_mean < 10.0) and (channel_std < 5.0)
+
+        # 15帧平滑（需要连续多帧确认）
+        self.night_mode_history.append(1 if is_gray else 0)
+        night_ratio = sum(self.night_mode_history) / len(self.night_mode_history)
+        self.night_mode = (night_ratio > 0.7)  # 70%以上帧为灰阶→确认夜晚
+
+        return self.night_mode

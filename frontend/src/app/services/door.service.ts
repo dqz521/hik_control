@@ -20,6 +20,7 @@ export interface DoorStatus {
     variance: number;
     edge: number;
     panel: number;
+    night: number;
   };
 }
 

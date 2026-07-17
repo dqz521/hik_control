@@ -35,14 +35,14 @@ export class DoorControlComponent implements OnInit, OnDestroy, AfterViewInit {
   visualConfidence = 0;
   detectionEnabled = true;
 
-  // 六项子评分
-  scores: { [key: string]: number; seam: number; motion: number; diff: number; variance: number; edge: number; panel: number } = {
-    seam: 0, motion: 0, diff: 0, variance: 0, edge: 0, panel: 0
+  // 七项子评分（含夜晚模式标识）
+  scores: { [key: string]: number; seam: number; motion: number; diff: number; variance: number; edge: number; panel: number; night: number } = {
+    seam: 0, motion: 0, diff: 0, variance: 0, edge: 0, panel: 0, night: 0
   };
   scoreLabels: { [key: string]: string } = {
-    seam: '黑线', panel: '门扇', motion: '运动', diff: '差异', variance: '方差', edge: '边缘'
+    seam: '黑线', panel: '门扇', motion: '运动', diff: '差异', variance: '方差', edge: '边缘', night: '夜间'
   };
-  scoreKeys: string[] = ['seam', 'panel', 'motion', 'diff', 'variance', 'edge'];
+  scoreKeys: string[] = ['seam', 'panel', 'motion', 'diff', 'variance', 'edge', 'night'];
 
   // 操作日志
   logs: Array<{ time: string; action: string }> = [];
