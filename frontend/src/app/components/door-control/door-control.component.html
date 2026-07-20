@@ -171,7 +171,55 @@
       </div>
     </div>
 
-    <!-- 日志面板 -->
+    <!-- 最近开门记录面板 -->
+    <div class="tech-card recent-panel">
+      <div class="panel-header">
+        <div class="panel-title">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#00ccff" stroke-width="2">
+            <circle cx="12" cy="12" r="10"/>
+            <polyline points="12,6 12,12 16,14"/>
+          </svg>
+          <span>最近开门记录</span>
+          <span class="total-badge">累计 {{ totalOpens }} 次</span>
+        </div>
+      </div>
+
+      <div class="recent-list">
+        <div class="recent-item" *ngFor="let record of recentOpens; let i = index"
+             [style.animationDelay]="i * 0.05 + 's'">
+          <span class="recent-index">#{{ record.id }}</span>
+          <span class="recent-time">{{ record.timestamp }}</span>
+          <span class="recent-conf">{{ (record.confidence * 100).toFixed(0) }}%</span>
+          <button class="btn-snapshot"
+                  *ngIf="record.snapshot_path"
+                  (click)="viewSnapshot(record)"
+                  title="查看开门截图">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <rect x="3" y="3" width="18" height="18" rx="2"/>
+              <circle cx="8.5" cy="8.5" r="1.5"/>
+              <polyline points="21,15 16,10 5,21"/>
+            </svg>
+          </button>
+          <span class="recent-no-snap" *ngIf="!record.snapshot_path">—</span>
+        </div>
+        <div class="recent-empty" *ngIf="recentOpens.length === 0">
+          暂无开门记录
+        </div>
+      </div>
+    </div>
+
+    <!-- 截图预览弹窗 -->
+    <div class="snapshot-modal" *ngIf="selectedSnapshot" (click)="closeSnapshot()">
+      <div class="snapshot-content" (click)="$event.stopPropagation()">
+        <div class="snapshot-header">
+          <span>开门截图 #{{ selectedSnapshot.id }}</span>
+          <button class="snapshot-close" (click)="closeSnapshot()">✕</button>
+        </div>
+        <img [src]="selectedSnapshot.url" alt="开门截图" class="snapshot-img" />
+      </div>
+    </div>
+
+    <!-- 操作日志面板 -->
     <div class="tech-card log-panel">
       <div class="panel-header">
         <div class="panel-title">

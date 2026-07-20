@@ -18,6 +18,9 @@ frontend/.angular/
 # IDE
 .vscode/
 .idea/
+
+# Database & snapshots
+backend/data/
 *.swp
 *.swo
 

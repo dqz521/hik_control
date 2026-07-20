@@ -1,6 +1,6 @@
 import { Component, OnDestroy, OnInit, AfterViewInit } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
-import { DoorService, DoorStatus, DoorStats } from '../../services/door.service';
+import { DoorService, DoorStatus, DoorStats, DoorOpenRecord } from '../../services/door.service';
 import { Subscription } from 'rxjs';
 import { Socket } from 'socket.io-client';
 
@@ -52,6 +52,11 @@ export class DoorControlComponent implements OnInit, OnDestroy, AfterViewInit {
   todayOpens: number = 0;
   chartInstance: any = null;
 
+  // 最近开门记录
+  recentOpens: DoorOpenRecord[] = [];
+  selectedSnapshot: { id: number; url: string } | null = null;
+  totalOpens: number = 0;
+
   constructor(private doorService: DoorService, private http: HttpClient) {}
 
   ngOnInit(): void {
@@ -61,6 +66,7 @@ export class DoorControlComponent implements OnInit, OnDestroy, AfterViewInit {
     setInterval(() => this.pollScores(), 1000);
     this.loadDoorStatus();
     this.loadStats();
+    this.loadRecentOpens();
 
     // WebSocket
     this.socketConnection = this.doorService.connectSocket();
@@ -70,7 +76,10 @@ export class DoorControlComponent implements OnInit, OnDestroy, AfterViewInit {
     this.socketConnection.on('door_stats_changed', (data: DoorStats) => {
       this.doorStats = data;
       this.todayOpens = data.today_total || 0;
+      this.totalOpens = data.total || 0;
       this.updateChart(data);
+      // 统计数据变化时刷新最近开门记录
+      this.loadRecentOpens();
     });
 
     this.systemConnected = true;
@@ -93,10 +102,37 @@ export class DoorControlComponent implements OnInit, OnDestroy, AfterViewInit {
         if (res.code === 0) {
           this.doorStats = res.data;
           this.todayOpens = res.data.today_total || 0;
+          this.totalOpens = res.data.total || 0;
           this.updateChart(res.data);
         }
       }
     });
+  }
+
+  /** 加载最近开门记录 */
+  loadRecentOpens(): void {
+    this.doorService.getRecentOpens(10).subscribe({
+      next: (res) => {
+        if (res.code === 0) {
+          this.recentOpens = res.data;
+        }
+      }
+    });
+  }
+
+  /** 查看开门截图 */
+  viewSnapshot(record: DoorOpenRecord): void {
+    if (record.snapshot_path) {
+      this.selectedSnapshot = {
+        id: record.id,
+        url: this.doorService.getSnapshotUrl(record.id)
+      };
+    }
+  }
+
+  /** 关闭截图弹窗 */
+  closeSnapshot(): void {
+    this.selectedSnapshot = null;
   }
 
   /** 初始化折线图 */

@@ -35,6 +35,15 @@ export interface DoorStats {
   today_total: number;
   hourly_today: { [hour: string]: number };
   week: { [date: string]: number };
+  total?: number;
+}
+
+export interface DoorOpenRecord {
+  id: number;
+  event_type: string;
+  timestamp: string;
+  confidence: number;
+  snapshot_path: string | null;
 }
 
 @Injectable({ providedIn: 'root' })
@@ -72,6 +81,16 @@ export class DoorService {
   /** 获取开关门统计 */
   getDoorStats(): Observable<ApiResponse<DoorStats>> {
     return this.http.get<ApiResponse<DoorStats>>('/api/door/stats');
+  }
+
+  /** 获取最近 N 次开门记录 */
+  getRecentOpens(limit: number = 10): Observable<ApiResponse<DoorOpenRecord[]>> {
+    return this.http.get<ApiResponse<DoorOpenRecord[]>>(`/api/door/recent-opens?limit=${limit}`);
+  }
+
+  /** 获取开门截图 URL */
+  getSnapshotUrl(eventId: number): string {
+    return `/api/door/snapshot/${eventId}?t=${Date.now()}`;
   }
 
   /** 获取监控画面URL（带随机参数防缓存） */

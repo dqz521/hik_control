@@ -10,8 +10,12 @@
 hik_control/
 ├── backend/                              # Python 后端
 │   ├── app.py                            # Flask 主服务（API + RTSP流 + HUD）
+│   ├── db.py                             # 🆕 SQLite 数据库模块（事件记录/截图存储）
 │   ├── door_detector.py                  # 玻璃门视觉检测器（CV）
 │   ├── requirements.txt                  # Python 依赖
+│   ├── data/                             # 🆕 数据库 & 截图存储目录（自动创建）
+│   │   ├── door_events.db                # SQLite 数据库文件
+│   │   └── snapshots/                    # 开门截图 (open_YYYYMMDD_HHMMSS.jpg)
 │   ├── test_door.py ~ test_door4.py      # 门禁设备调试脚本
 │   └── __pycache__/
 │
@@ -238,6 +242,18 @@ cd frontend && npx ng serve --port 4200 --proxy-config proxy.conf.json
 | `GET` | `/api/health` | 健康检查（含门禁设备和摄像头连接状态） |
 | `POST` | `/api/door/detector/reset` | 重置视觉检测器（重新校准参考帧） |
 | `GET` | `/api/logs` | 操作日志 |
+
+### 🆕 数据库 & 开门记录
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| `GET` | `/api/door/recent-opens?limit=10` | 获取最近 N 次开门记录（时间+置信度+截图） |
+| `GET` | `/api/door/snapshot/<event_id>` | 获取开门截图 JPEG |
+
+**数据库**：SQLite（零依赖，Python 内置），自动创建于 `backend/data/door_events.db`
+- `door_events` 表：每次开关门事件（类型、时间、置信度、截图路径）
+- `door_daily_stats` 表：每日聚合统计
+- 截图存储：`backend/data/snapshots/open_YYYYMMDD_HHMMSS.jpg`
 
 ### MQTT 协议
 

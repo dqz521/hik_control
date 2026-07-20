@@ -22,6 +22,7 @@ from flask_cors import CORS
 from flask_socketio import SocketIO, emit
 
 from door_detector import GlassDoorDetector
+import db
 
 app = Flask(__name__)
 CORS(app, resources={r"/*": {"origins": "*"}})
@@ -76,33 +77,52 @@ last_visual_state = False
 
 
 def record_door_event():
-    """根据视觉检测状态变化记录开门事件"""
-    global door_stats, last_visual_state
+    """根据视觉检测状态变化记录开门事件（写入数据库 + 保存截图）"""
+    global last_visual_state
     current_visual = door_state.get("visual_detected", False)
     if current_visual and not last_visual_state:
+        confidence = door_state.get("visual_confidence", 0)
+
+        # 抓取当前帧作为开门截图
+        snapshot_bytes = None
+        with rtsp_frame_lock:
+            if rtsp_frame is not None:
+                snapshot_bytes = rtsp_frame
+
+        # 写入数据库
+        db.insert_door_event("open", confidence, snapshot_bytes)
+        db.upsert_daily_stats()
+
+        # 更新内存统计（兼容）
         today = datetime.now().strftime("%Y-%m-%d")
         hour = datetime.now().strftime("%H")
         door_stats["daily"][today] += 1
         door_stats["hourly_today"][hour] += 1
         door_stats["today_total"] = door_stats["daily"][today]
+
         socketio.emit("door_stats_changed", get_door_stats_data())
-        print(f"[STATS] 视觉检测到开门 #{door_stats['today_total']} (今日)")
+        print(f"[STATS] 视觉检测到开门 #{door_stats['today_total']} (今日) [已写入DB]")
     last_visual_state = current_visual
 
 
 def get_door_stats_data():
-    """获取统计数据"""
-    today = datetime.now().strftime("%Y-%m-%d")
-    week_data = {}
-    for i in range(6, -1, -1):
-        d = (datetime.now() - timedelta(days=i)).strftime("%Y-%m-%d")
-        week_data[d] = door_stats["daily"].get(d, 0)
-    return {
-        "today": door_stats["daily"].get(today, 0),
-        "today_total": door_stats.get("today_total", 0),
-        "hourly_today": dict(door_stats["hourly_today"]),
-        "week": week_data,
-    }
+    """获取统计数据（优先从数据库读取）"""
+    try:
+        return db.get_all_stats()
+    except Exception as e:
+        print(f"[STATS] 数据库读取失败，回退内存: {e}")
+        today = datetime.now().strftime("%Y-%m-%d")
+        week_data = {}
+        for i in range(6, -1, -1):
+            d = (datetime.now() - timedelta(days=i)).strftime("%Y-%m-%d")
+            week_data[d] = door_stats["daily"].get(d, 0)
+        return {
+            "today": door_stats["daily"].get(today, 0),
+            "today_total": door_stats.get("today_total", 0),
+            "hourly_today": dict(door_stats["hourly_today"]),
+            "week": week_data,
+            "total": sum(door_stats["daily"].values()),
+        }
 
 # ============================================================
 # 门禁状态管理
@@ -555,6 +575,29 @@ def get_door_stats():
     })
 
 
+@app.route("/api/door/recent-opens", methods=["GET"])
+def get_recent_opens():
+    """获取最近 N 次开门记录（含截图信息）"""
+    limit = request.args.get("limit", 10, type=int)
+    try:
+        records = db.get_recent_opens(limit)
+        return jsonify({"code": 0, "data": records, "message": "success"})
+    except Exception as e:
+        return jsonify({"code": 1, "message": str(e)})
+
+
+@app.route("/api/door/snapshot/<int:event_id>", methods=["GET"])
+def get_snapshot(event_id):
+    """获取开门截图"""
+    try:
+        path = db.get_snapshot_path(event_id)
+        if path and os.path.exists(path):
+            return send_file(path, mimetype="image/jpeg")
+        return jsonify({"code": 1, "message": "截图不存在"}), 404
+    except Exception as e:
+        return jsonify({"code": 1, "message": str(e)}), 500
+
+
 @app.route("/api/door/detector/reset", methods=["POST"])
 def reset_door_detector():
     """重置视觉检测器（重新采集参考帧）"""
@@ -676,7 +719,6 @@ def start_mqtt():
 # ============================================================
 # 静态文件托管（生产环境托管 Angular 前端）
 # ============================================================
-from flask import send_from_directory
 import os as _os
 
 # 前端构建产物目录（Angular 17+ 输出到 dist/browser）
@@ -687,9 +729,34 @@ _FRONTEND_DIR = _os.path.join(_os.path.dirname(__file__), "..", "frontend", "dis
 @app.route("/<path:path>")
 def serve_frontend(path):
     """托管 Angular 前端静态文件，支持 SPA 路由回退"""
+    MIME_MAP = {
+        ".js": "application/javascript",
+        ".css": "text/css",
+        ".html": "text/html",
+        ".json": "application/json",
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".svg": "image/svg+xml",
+        ".ico": "image/x-icon",
+        ".woff": "font/woff",
+        ".woff2": "font/woff2",
+    }
     if path and _os.path.exists(_os.path.join(_FRONTEND_DIR, path)):
-        return send_from_directory(_FRONTEND_DIR, path)
-    return send_from_directory(_FRONTEND_DIR, "index.html")
+        filepath = _os.path.join(_FRONTEND_DIR, path)
+        ext = _os.path.splitext(path)[1].lower()
+        mimetype = MIME_MAP.get(ext, "application/octet-stream")
+        with open(filepath, "rb") as f:
+            content = f.read()
+        resp = Response(content, mimetype=mimetype)
+        resp.headers["Content-Type"] = mimetype  # 覆盖 Flask 自动添加的 charset
+        return resp
+    # SPA fallback
+    with open(_os.path.join(_FRONTEND_DIR, "index.html"), "rb") as f:
+        content = f.read()
+    resp = Response(content, mimetype="text/html")
+    resp.headers["Content-Type"] = "text/html"
+    return resp
 
 
 # ============================================================
@@ -706,6 +773,9 @@ if __name__ == "__main__":
     print(f"  摄像头 RTSP: {CAMERA_CONFIG['rtsp_sub']}")
     print(f"  门禁设备:    {DOOR_DEVICE_CONFIG['model']} @ {DOOR_DEVICE_CONFIG['ip']}")
     print("=" * 60)
+
+    # 初始化数据库
+    db.init_db()
 
     # 检查门禁设备连接
     print("[HIK] 正在检查门禁设备连接...")
