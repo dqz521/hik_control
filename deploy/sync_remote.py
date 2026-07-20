@@ -19,7 +19,9 @@ scp.put('c:/crestron/coding/hik_control/backend/app.py',
         '/home/binye/hik_control/backend/app.py')
 scp.put('c:/crestron/coding/hik_control/backend/door_detector.py',
         '/home/binye/hik_control/backend/door_detector.py')
-print("app.py, door_detector.py 已上传")
+scp.put('c:/crestron/coding/hik_control/backend/db.py',
+        '/home/binye/hik_control/backend/db.py')
+print("app.py, door_detector.py, db.py 已上传")
 
 # ====== 2. 上传前端文件 ======
 print("=== 上传前端文件 ===")
