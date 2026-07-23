@@ -1,4 +1,6 @@
 import { Component } from '@angular/core';
+import { Router, NavigationEnd } from '@angular/router';
+import { filter } from 'rxjs/operators';
 
 @Component({
   selector: 'app-root',
@@ -21,6 +23,26 @@ import { Component } from '@angular/core';
             <span class="subtitle">HIKVISION ACCESS CONTROL SYSTEM</span>
           </div>
         </div>
+        <!-- 导航 -->
+        <nav class="header-nav">
+          <a class="nav-link" routerLink="/" routerLinkActive="active" [routerLinkActiveOptions]="{exact: true}">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <rect x="3" y="3" width="18" height="18" rx="2"/>
+              <circle cx="8.5" cy="8.5" r="1.5"/>
+              <polyline points="21 15 16 10 5 21"/>
+            </svg>
+            监控面板
+          </a>
+          <a class="nav-link" routerLink="/personnel" routerLinkActive="active">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/>
+              <circle cx="9" cy="7" r="4"/>
+              <path d="M23 21v-2a4 4 0 0 0-3-3.87"/>
+              <path d="M16 3.13a4 4 0 0 1 0 7.75"/>
+            </svg>
+            门禁识别管理
+          </a>
+        </nav>
         <div class="header-right">
           <div class="system-status">
             <span class="status-indicator online"></span>
@@ -32,7 +54,7 @@ import { Component } from '@angular/core';
 
       <!-- 主体内容 -->
       <main class="main-content">
-        <app-door-control></app-door-control>
+        <router-outlet></router-outlet>
       </main>
 
       <!-- 底部状态栏 -->
@@ -92,6 +114,35 @@ import { Component } from '@angular/core';
       letter-spacing: 3px;
       color: var(--text-accent);
       text-shadow: 0 0 20px rgba(0, 200, 255, 0.5);
+    }
+
+    /* ---- 导航 ---- */
+    .header-nav {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-left: 30px;
+    }
+    .nav-link {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 8px 16px;
+      border-radius: 6px;
+      color: #667788;
+      text-decoration: none;
+      font-size: 13px;
+      transition: all 0.3s;
+      border: 1px solid transparent;
+    }
+    .nav-link:hover {
+      color: #99aabb;
+      background: rgba(0, 200, 255, 0.05);
+    }
+    .nav-link.active {
+      color: #00ccff;
+      background: rgba(0, 200, 255, 0.1);
+      border-color: rgba(0, 200, 255, 0.3);
     }
 
     .subtitle {

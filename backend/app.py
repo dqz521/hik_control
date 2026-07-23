@@ -22,7 +22,10 @@ from flask_cors import CORS
 from flask_socketio import SocketIO, emit
 
 from door_detector import GlassDoorDetector
+from hik_event_reader import HikEventReader
 import db
+import person_db
+from person_tracker import PersonTracker
 
 app = Flask(__name__)
 CORS(app, resources={r"/*": {"origins": "*"}})
@@ -153,6 +156,18 @@ door_state = {
 door_detector = GlassDoorDetector()
 
 # ============================================================
+# 人员追踪器
+# ============================================================
+person_tracker = PersonTracker()
+person_events = []  # 最近的人员进出事件
+person_events_lock = threading.Lock()
+
+# ============================================================
+# 海康门禁设备事件读取器
+# ============================================================
+hik_event_reader = HikEventReader(DOOR_DEVICE_CONFIG)
+
+# ============================================================
 # 海康门禁设备 ISAPI 控制
 # ============================================================
 hik_device_connected = False
@@ -234,12 +249,19 @@ rtsp_frame_lock = threading.Lock()
 rtsp_connected = False
 rtsp_cap = None
 rtsp_thread = None
+debug_viewers = 0          # 调试流活跃观看者计数
+detect_frame_counter = 0   # 门检测帧计数器
 
 def rtsp_capture_loop():
     """后台线程：持续从 RTSP 流读取帧"""
-    global rtsp_frame, rtsp_debug_frame, rtsp_connected, rtsp_cap
+    global rtsp_frame, rtsp_debug_frame, rtsp_connected, rtsp_cap, detect_frame_counter
 
-    rtsp_url = CAMERA_CONFIG["rtsp_sub"]  # 子码流，带宽更低
+    rtsp_url = CAMERA_CONFIG["rtsp_sub"]  # 子码流 640x360，CPU友好
+
+    # 缓存上次门检测结果（降频复用）
+    last_scores = door_state["scores"]
+    last_is_open = False
+    last_confidence = 0.0
 
     while True:
         try:
@@ -263,27 +285,64 @@ def rtsp_capture_loop():
                     print("[RTSP] 读取帧失败，重新连接...")
                     break
 
-                # ---- 视觉门状态检测 ----
-                is_open_visual, confidence, debug_frame, scores = door_detector.detect(frame)
+                detect_frame_counter += 1
 
-                door_state["visual_detected"] = bool(is_open_visual)
-                door_state["visual_confidence"] = round(float(confidence), 2)
-                door_state["scores"] = scores
-                # 统一门状态：is_open 跟随视觉检测结果
-                door_state["is_open"] = bool(is_open_visual)
+                # ---- 跳帧：每3帧只处理1帧，其余复用上次编码结果 ----
+                if detect_frame_counter % 3 != 0:
+                    continue
 
-                # ---- 记录开门事件（视觉检测状态变化）----
+                # ---- 视觉门状态检测（每3帧一次，与跳帧同步） ----
+                is_open_visual, confidence, _, scores = door_detector.detect(frame)
+                last_is_open = bool(is_open_visual)
+                last_confidence = round(float(confidence), 2)
+                last_scores = scores
+
+                door_state["visual_detected"] = last_is_open
+                door_state["visual_confidence"] = last_confidence
+                door_state["scores"] = last_scores
+                door_state["is_open"] = last_is_open
+
+                # ---- 记录开门事件 ----
                 record_door_event()
+
+                # ---- 人员追踪（HOG: 480x270）----
+                small_frame = cv2.resize(frame, (480, 270))
+                _, pevents = person_tracker.process_frame(small_frame, original_frame=frame)
+                if pevents:
+                    with person_events_lock:
+                        person_events.extend(pevents)
+                        if len(person_events) > 50:
+                            person_events = person_events[-50:]
+                    socketio.emit("person_events", pevents)
+                    try:
+                        inside = person_db.get_currently_inside()
+                        socketio.emit("personnel_update", {
+                            "inside_count": len(inside),
+                            "inside_persons": inside
+                        })
+                    except Exception:
+                        pass
+
+                # ---- 人体框 + 方向箭头叠加 ----
+                frame = person_tracker.overlay_bodies(frame)
 
                 # ---- 叠加 HUD 信息到原帧 ----
                 frame = overlay_hud(frame)
 
-                # ---- 编码输出 ----
-                _, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
-                _, debug_jpeg = cv2.imencode(".jpg", debug_frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
-                with rtsp_frame_lock:
-                    rtsp_frame = jpeg.tobytes()
-                    rtsp_debug_frame = debug_jpeg.tobytes()
+                # ---- 编码主帧 ----
+                _, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 75])
+
+                # ---- 调试帧：仅有人观看时生成（懒加载） ----
+                if debug_viewers > 0:
+                    tracker_debug = person_tracker.generate_debug_frame(frame)
+                    tracker_debug = door_detector.draw_rois(tracker_debug)
+                    _, debug_jpeg = cv2.imencode(".jpg", tracker_debug, [cv2.IMWRITE_JPEG_QUALITY, 50])
+                    with rtsp_frame_lock:
+                        rtsp_frame = jpeg.tobytes()
+                        rtsp_debug_frame = debug_jpeg.tobytes()
+                else:
+                    with rtsp_frame_lock:
+                        rtsp_frame = jpeg.tobytes()
 
         except Exception as e:
             print(f"[RTSP] 异常: {e}，5秒后重试...")
@@ -328,6 +387,14 @@ def overlay_hud(frame):
     today_opens = door_stats.get("today_total", 0)
     cv2.putText(frame, f"TODAY: {today_opens} opens", (10, h - 80),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 1, cv2.LINE_AA)
+
+    # 当前在内人数
+    try:
+        inside_count = person_db.get_inside_count()
+        cv2.putText(frame, f"INSIDE: {inside_count}", (10, h - 55),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 100), 1, cv2.LINE_AA)
+    except Exception:
+        pass
 
     # 门禁状态（统一使用视觉检测结果）
     vis_detected = door_state.get("visual_detected", False)
@@ -532,17 +599,27 @@ def camera_stream():
 
 @app.route("/api/camera/debug/stream")
 def camera_debug_stream():
-    """MJPEG 调试视频流 - 显示检测 ROI 和评分"""
+    """MJPEG 调试视频流 - 显示检测 ROI 和评分（懒加载：无人观看时不生成）"""
+    global debug_viewers
+
     def generate():
-        while True:
-            with rtsp_frame_lock:
-                if rtsp_debug_frame is not None:
-                    frame = rtsp_debug_frame
-                else:
-                    frame = generate_simulated_frame()
-            yield (b"--frame\r\n"
-                   b"Content-Type: image/jpeg\r\n\r\n" + frame + b"\r\n")
-            time.sleep(0.05)
+        global debug_viewers
+        debug_viewers += 1
+        try:
+            while True:
+                with rtsp_frame_lock:
+                    if rtsp_debug_frame is not None:
+                        frame = rtsp_debug_frame
+                    else:
+                        frame = generate_simulated_frame()
+                yield (b"--frame\r\n"
+                       b"Content-Type: image/jpeg\r\n\r\n" + frame + b"\r\n")
+                time.sleep(0.05)
+        except GeneratorExit:
+            pass
+        finally:
+            debug_viewers = max(0, debug_viewers - 1)
+
     return Response(generate(), mimetype="multipart/x-mixed-replace; boundary=frame")
 
 
@@ -598,6 +675,183 @@ def get_snapshot(event_id):
         return jsonify({"code": 1, "message": str(e)}), 500
 
 
+# ============================================================
+# 人员管理 API
+# ============================================================
+
+@app.route("/api/personnel/inside", methods=["GET"])
+def get_inside_persons():
+    """获取当前在公司内的人员列表"""
+    try:
+        inside = person_db.get_currently_inside()
+        return jsonify({
+            "code": 0,
+            "data": {
+                "count": len(inside),
+                "persons": inside
+            },
+            "message": "success"
+        })
+    except Exception as e:
+        return jsonify({"code": 1, "message": str(e)})
+
+
+@app.route("/api/personnel/records", methods=["GET"])
+def get_personnel_records():
+    """获取人员进出记录"""
+    limit = request.args.get("limit", 50, type=int)
+    offset = request.args.get("offset", 0, type=int)
+    date = request.args.get("date", None, type=str)
+    try:
+        records = person_db.get_access_records(limit=limit, offset=offset, date=date)
+        inside_count = person_db.get_inside_count()
+        return jsonify({
+            "code": 0,
+            "data": {
+                "records": records,
+                "inside_count": inside_count
+            },
+            "message": "success"
+        })
+    except Exception as e:
+        return jsonify({"code": 1, "message": str(e)})
+
+
+@app.route("/api/personnel/known", methods=["GET"])
+def get_known_persons():
+    """获取所有已知人员"""
+    try:
+        persons = person_db.get_all_known_persons()
+        return jsonify({"code": 0, "data": persons, "message": "success"})
+    except Exception as e:
+        return jsonify({"code": 1, "message": str(e)})
+
+
+@app.route("/api/personnel/known", methods=["POST"])
+def add_known_person_api():
+    """添加已知人员"""
+    try:
+        data = request.get_json() or {}
+        name = data.get("name", "").strip()
+        if not name:
+            return jsonify({"code": 1, "message": "姓名不能为空"})
+        department = data.get("department", "")
+        phone = data.get("phone", "")
+        pid = person_db.add_known_person(name=name, department=department, phone=phone)
+        return jsonify({"code": 0, "data": {"id": pid}, "message": "添加成功"})
+    except Exception as e:
+        return jsonify({"code": 1, "message": str(e)})
+
+
+@app.route("/api/personnel/known/<int:person_id>", methods=["DELETE"])
+def delete_known_person(person_id):
+    """删除已知人员"""
+    try:
+        person_db.delete_person(person_id)
+        return jsonify({"code": 0, "message": "删除成功"})
+    except Exception as e:
+        return jsonify({"code": 1, "message": str(e)})
+
+@app.route("/api/personnel/known/<int:person_id>", methods=["PUT"])
+def update_person_api(person_id):
+    """更新已知人员信息（人工标注）"""
+    try:
+        data = request.get_json() or {}
+        name = data.get("name", "").strip()
+        if name:
+            person_db.update_person_name(person_id, name)
+        return jsonify({"code": 0, "message": "更新成功"})
+    except Exception as e:
+        return jsonify({"code": 1, "message": str(e)})
+
+
+# ============================================================
+# 设备端事件 API（DS-K1T341M ISAPI）
+# ============================================================
+@app.route("/api/device/events", methods=["GET"])
+def get_device_events():
+    """获取门禁设备事件列表"""
+    limit = request.args.get("limit", 50, type=int)
+    category = request.args.get("category", None, type=str)
+    try:
+        events = hik_event_reader.get_events(limit=limit, category=category)
+        return jsonify({"code": 0, "data": events, "message": "success"})
+    except Exception as e:
+        return jsonify({"code": 1, "message": str(e)})
+
+
+@app.route("/api/device/persons", methods=["GET"])
+def get_device_persons():
+    """获取设备端已注册人员"""
+    try:
+        persons = hik_event_reader.get_persons()
+        return jsonify({"code": 0, "data": persons, "message": "success"})
+    except Exception as e:
+        return jsonify({"code": 1, "message": str(e)})
+
+
+@app.route("/api/device/strangers", methods=["GET"])
+def get_device_strangers():
+    """获取设备端陌生人记录"""
+    limit = request.args.get("limit", 50, type=int)
+    try:
+        strangers = hik_event_reader.get_strangers(limit=limit)
+        return jsonify({"code": 0, "data": strangers, "message": "success"})
+    except Exception as e:
+        return jsonify({"code": 1, "message": str(e)})
+
+
+@app.route("/api/device/refresh", methods=["POST"])
+def refresh_device_data():
+    """手动刷新设备人员列表"""
+    try:
+        hik_event_reader.refresh_persons()
+        return jsonify({"code": 0, "message": "刷新成功"})
+    except Exception as e:
+        return jsonify({"code": 1, "message": str(e)})
+
+
+@app.route("/api/personnel/stats", methods=["GET"])
+def get_personnel_stats():
+    """获取人员统计"""
+    date = request.args.get("date", None, type=str)
+    try:
+        stats = person_db.get_daily_personnel_stats(date)
+        inside_count = person_db.get_inside_count()
+        stats["current_inside"] = inside_count
+        return jsonify({"code": 0, "data": stats, "message": "success"})
+    except Exception as e:
+        return jsonify({"code": 1, "message": str(e)})
+
+
+@app.route("/api/personnel/person/<int:person_id>/stats", methods=["GET"])
+def get_person_stats_api(person_id):
+    """获取特定人员统计"""
+    try:
+        stats = person_db.get_person_today_stats(person_id)
+        return jsonify({"code": 0, "data": stats, "message": "success"})
+    except Exception as e:
+        return jsonify({"code": 1, "message": str(e)})
+
+
+@app.route("/api/personnel/tracked", methods=["GET"])
+def get_tracked_persons_api():
+    """获取当前追踪中的人员"""
+    try:
+        tracked = person_tracker.get_tracked_persons()
+        return jsonify({"code": 0, "data": tracked, "message": "success"})
+    except Exception as e:
+        return jsonify({"code": 1, "message": str(e)})
+
+
+@app.route("/api/personnel/events", methods=["GET"])
+def get_person_events_api():
+    """获取最近的人员进出事件"""
+    with person_events_lock:
+        events = list(person_events)
+    return jsonify({"code": 0, "data": events, "message": "success"})
+
+
 @app.route("/api/door/detector/reset", methods=["POST"])
 def reset_door_detector():
     """重置视觉检测器（重新采集参考帧）"""
@@ -621,6 +875,15 @@ def handle_connect():
     print("客户端已连接")
     emit("door_state_changed", door_state)
     emit("door_stats_changed", get_door_stats_data())
+    # 推送当前人员信息
+    try:
+        inside = person_db.get_currently_inside()
+        emit("personnel_update", {
+            "inside_count": len(inside),
+            "inside_persons": inside
+        })
+    except Exception as e:
+        print(f"[WS] 人员数据推送失败: {e}")
 
 
 @socketio.on("disconnect")
@@ -776,6 +1039,8 @@ if __name__ == "__main__":
 
     # 初始化数据库
     db.init_db()
+    person_db.init_person_db()
+    print("[PersonTracker] 人员追踪系统已启动")
 
     # 检查门禁设备连接
     print("[HIK] 正在检查门禁设备连接...")
@@ -786,6 +1051,9 @@ if __name__ == "__main__":
 
     # 启动 RTSP 视频捕获线程
     start_rtsp_capture()
+
+    # 启动设备事件轮询
+    hik_event_reader.start()
 
     # 启动 MQTT 客户端
     start_mqtt()

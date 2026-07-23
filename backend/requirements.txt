@@ -3,3 +3,5 @@ flask-cors==4.0.0
 flask-socketio==5.3.5
 eventlet==0.33.3
 Pillow==10.2.0
+opencv-contrib-python==4.9.0.80
+numpy==1.26.4

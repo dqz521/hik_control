@@ -192,17 +192,29 @@ class GlassDoorDetector:
         """根据画面尺寸计算旋转 ROI 参数 (cx, cy, rw, rh, angle)"""
         rois = {}
         for name, cfg in self.roi_config.items():
-            # 先算正交框的左上角坐标
             rx = int(cfg["x"] * w)
             ry = int(cfg["y"] * h)
             rw = int(cfg["w"] * w)
             rh = int(cfg["h"] * h)
             angle = cfg.get("angle", 0)
-            # 中心点
             cx = rx + rw // 2
             cy = ry + rh // 2
             rois[name] = (cx, cy, rw, rh, angle)
         return rois
+
+    def draw_rois(self, frame):
+        """在任意帧上绘制三个检测 ROI 框"""
+        h, w = frame.shape[:2]
+        rois = self._get_rois(w, h)
+        for name, (cx, cy, rw, rh, angle) in rois.items():
+            color = (0, 255, 255) if name == "center_gap" else (0, 255, 0)
+            rect = ((cx, cy), (rw, rh), angle)
+            box = cv2.boxPoints(rect)
+            box = np.int32(box)
+            cv2.drawContours(frame, [box], 0, color, 2)
+            cv2.putText(frame, name, (int(cx - rw // 2), int(cy - rh // 2) - 5),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.4, color, 1)
+        return frame
 
     def _extract_rotated_roi(self, frame, cx, cy, rw, rh, angle):
         """

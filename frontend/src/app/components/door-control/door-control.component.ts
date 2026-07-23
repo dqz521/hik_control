@@ -1,6 +1,7 @@
 import { Component, OnDestroy, OnInit, AfterViewInit } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
 import { DoorService, DoorStatus, DoorStats, DoorOpenRecord } from '../../services/door.service';
+import { PersonService } from '../../services/person.service';
 import { Subscription } from 'rxjs';
 import { Socket } from 'socket.io-client';
 
@@ -44,8 +45,11 @@ export class DoorControlComponent implements OnInit, OnDestroy, AfterViewInit {
   };
   scoreKeys: string[] = ['seam', 'panel', 'motion', 'diff', 'variance', 'edge', 'night'];
 
-  // 操作日志
-  logs: Array<{ time: string; action: string }> = [];
+  // 人员进出日志（来自门禁设备）
+  accessLogs: Array<{ name: string; event_desc: string; time: string; category: string }> = [];
+
+  // 人员统计
+  personnelStats: any = null;
 
   // 统计数据
   doorStats: DoorStats | null = null;
@@ -57,16 +61,18 @@ export class DoorControlComponent implements OnInit, OnDestroy, AfterViewInit {
   selectedSnapshot: { id: number; url: string } | null = null;
   totalOpens: number = 0;
 
-  constructor(private doorService: DoorService, private http: HttpClient) {}
+  constructor(private doorService: DoorService, private personService: PersonService, private http: HttpClient) {}
 
   ngOnInit(): void {
     this.refreshCamera();
     this.checkCameraStatus();
     setInterval(() => this.checkCameraStatus(), 30000);
-    setInterval(() => this.pollScores(), 1000);
     this.loadDoorStatus();
     this.loadStats();
     this.loadRecentOpens();
+    this.loadPersonnelStats();
+    this.loadPersonnelLogs();
+    setInterval(() => { this.loadPersonnelStats(); this.loadPersonnelLogs(); }, 5000);
 
     // WebSocket
     this.socketConnection = this.doorService.connectSocket();
@@ -116,6 +122,24 @@ export class DoorControlComponent implements OnInit, OnDestroy, AfterViewInit {
         if (res.code === 0) {
           this.recentOpens = res.data;
         }
+      }
+    });
+  }
+
+  /** 加载人员统计 */
+  loadPersonnelStats(): void {
+    this.personService.getStats().subscribe({
+      next: (res: any) => {
+        if (res.code === 0) this.personnelStats = res.data;
+      }
+    });
+  }
+
+  /** 加载人员进出日志（门禁设备事件） */
+  loadPersonnelLogs(): void {
+    this.http.get<any>('/api/device/events?limit=10&category=pass').subscribe({
+      next: (res) => {
+        if (res.code === 0) this.accessLogs = res.data || [];
       }
     });
   }
@@ -222,7 +246,7 @@ export class DoorControlComponent implements OnInit, OnDestroy, AfterViewInit {
   resetDetector(): void {
     this.http.post<any>('/api/door/detector/reset', {}).subscribe({
       next: (res) => {
-        this.addLog('视觉检测器: ' + res.message);
+        // reset detector
       }
     });
   }
@@ -290,14 +314,14 @@ export class DoorControlComponent implements OnInit, OnDestroy, AfterViewInit {
       next: (res) => {
         if (res.code === 0) {
           this.updateDoorStatus(res.data);
-          this.addLog('开门成功');
+          // door opened
         } else {
-          this.addLog('开门失败: ' + res.message);
+          // door open failed
         }
         this.loading = false;
       },
       error: () => {
-        this.addLog('开门请求失败');
+        // door request failed
         this.loading = false;
       }
     });
@@ -310,14 +334,14 @@ export class DoorControlComponent implements OnInit, OnDestroy, AfterViewInit {
       next: (res) => {
         if (res.code === 0) {
           this.updateDoorStatus(res.data);
-          this.addLog('关门成功');
+          // door closed
         } else {
-          this.addLog('关门失败: ' + res.message);
+          // door close failed
         }
         this.loading = false;
       },
       error: () => {
-        this.addLog('关门请求失败');
+        // door close request failed
         this.loading = false;
       }
     });
@@ -344,16 +368,6 @@ export class DoorControlComponent implements OnInit, OnDestroy, AfterViewInit {
       return value > 0.6 ? '#00e676' : value > 0.3 ? '#ff9100' : '#ff3d3d';
     }
     return value > 0.6 ? '#ff3d3d' : value > 0.3 ? '#ff9100' : '#00e676';
-  }
-
-  /** 添加操作日志 */
-  private addLog(action: string): void {
-    const now = new Date();
-    const time = now.toLocaleTimeString('zh-CN', { hour12: false });
-    this.logs.unshift({ time, action });
-    if (this.logs.length > 10) {
-      this.logs.pop();
-    }
   }
 
   /** 格式化时间 */
