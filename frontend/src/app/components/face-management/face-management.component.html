@@ -1,0 +1,100 @@
+<div class="face-page">
+  <!-- 顶部操作栏 -->
+  <div class="page-header">
+    <div class="page-title">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#00ccff" stroke-width="2">
+        <circle cx="12" cy="8" r="5"/>
+        <path d="M20 21a8 8 0 0 0-16 0"/>
+      </svg>
+      <span>人脸库管理</span>
+      <span class="count-badge">{{ persons.length }} 人</span>
+    </div>
+    <div class="header-actions">
+      <button class="tech-btn btn-add" (click)="showAddForm = !showAddForm">
+        {{ showAddForm ? '取消' : '+ 添加人员' }}
+      </button>
+      <button class="tech-btn btn-refresh" (click)="loadPersons()">↻ 刷新</button>
+      <button class="tech-btn btn-reextract" (click)="reExtract()" [disabled]="loading"
+              title="为有照片但无特征的人员重新提取人脸特征">
+        ⚡ 补提特征
+      </button>
+    </div>
+  </div>
+
+  <!-- 添加人员表单 -->
+  <div class="tech-card add-form" *ngIf="showAddForm">
+    <div class="form-row">
+      <label>姓名 *</label>
+      <input [(ngModel)]="newName" placeholder="输入姓名" class="form-input" />
+    </div>
+    <div class="form-row">
+      <label>部门</label>
+      <input [(ngModel)]="newDepartment" placeholder="可选" class="form-input" />
+    </div>
+    <div class="form-row">
+      <label>电话</label>
+      <input [(ngModel)]="newPhone" placeholder="可选" class="form-input" />
+    </div>
+    <button class="tech-btn btn-confirm" (click)="addPerson()" [disabled]="loading || !newName.trim()">
+      确认添加
+    </button>
+  </div>
+
+  <!-- 人员卡片网格 -->
+  <div class="person-grid">
+    <div class="tech-card person-card" *ngFor="let p of persons">
+      <!-- 人脸照片 -->
+      <div class="face-photo">
+        <img *ngIf="p.has_face" [src]="getFaceUrl(p)" alt="人脸照片" class="face-img" />
+        <div *ngIf="!p.has_face" class="face-placeholder">
+          <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="#334455" stroke-width="1.5">
+            <circle cx="12" cy="8" r="5"/>
+            <path d="M20 21a8 8 0 0 0-16 0"/>
+          </svg>
+          <span>未注册</span>
+        </div>
+        <span class="face-badge" [class.registered]="p.has_face">
+          {{ p.has_face ? (p.has_embedding ? '已注册' : '待特征') : '无人脸' }}
+        </span>
+      </div>
+
+      <!-- 人员信息 -->
+      <div class="person-info">
+        <div class="person-name">{{ p.name }}</div>
+        <div class="person-meta">
+          <span *ngIf="p.department">{{ p.department }}</span>
+          <span *ngIf="p.phone">{{ p.phone }}</span>
+        </div>
+        <div class="person-time">注册: {{ p.created_at.slice(0, 10) }}</div>
+      </div>
+
+      <!-- 操作按钮 -->
+      <div class="person-actions">
+        <label class="tech-btn btn-sm btn-upload" title="上传人脸照片">
+          📷 上传
+          <input type="file" accept="image/*" hidden (change)="onFileSelect(p, $event)" />
+        </label>
+        <button class="tech-btn btn-sm btn-capture" (click)="captureFace(p)" title="从摄像头捕获人脸">
+          🎯 捕获
+        </button>
+        <button class="tech-btn btn-sm btn-del-face" *ngIf="p.has_face" (click)="deleteFace(p)" title="删除人脸特征">
+          ✕ 人脸
+        </button>
+        <button class="tech-btn btn-sm btn-del" (click)="deletePerson(p)" title="删除人员">
+          🗑 删除
+        </button>
+      </div>
+    </div>
+
+    <!-- 空状态 -->
+    <div class="empty-state" *ngIf="persons.length === 0">
+      <p>暂无注册人员</p>
+      <button class="tech-btn" (click)="showAddForm = true">添加第一个人员</button>
+    </div>
+  </div>
+
+  <!-- Toast 提示 -->
+  <div class="toast" *ngIf="toast" [class.ok]="toast.type === 'ok'" [class.err]="toast.type === 'err'">
+    {{ toast.msg }}
+  </div>
+</div>

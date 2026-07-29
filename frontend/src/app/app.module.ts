@@ -6,11 +6,13 @@ import { RouterModule, Routes } from '@angular/router';
 
 import { AppComponent } from './app.component';
 import { DoorControlComponent } from './components/door-control/door-control.component';
-import { PersonnelComponent } from './components/personnel/personnel.component';
+import { DoorStreamComponent } from './components/door-stream/door-stream.component';
+import { FaceManagementComponent } from './components/face-management/face-management.component';
 
 const routes: Routes = [
   { path: '', component: DoorControlComponent },
-  { path: 'personnel', component: PersonnelComponent },
+  { path: 'door-stream', component: DoorStreamComponent },
+  { path: 'faces', component: FaceManagementComponent },
   { path: '**', redirectTo: '' }
 ];
 
@@ -18,7 +20,8 @@ const routes: Routes = [
   declarations: [
     AppComponent,
     DoorControlComponent,
-    PersonnelComponent
+    DoorStreamComponent,
+    FaceManagementComponent
   ],
   imports: [
     BrowserModule,

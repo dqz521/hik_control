@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-人员追踪模块 - 人体检测、追踪、门线跨越判定
-使用 OpenCV HOG + 背景减除 + 质心追踪
+人员追踪模块 - YOLOv8n 人体检测 + YOLO11n-pose 骨骼 + 质心追踪 + 旋转门线跨越 + 彩色轨迹 + InsightFace 人脸识别
 """
+import os
 import time
 from collections import deque
 from datetime import datetime
@@ -12,40 +12,147 @@ import numpy as np
 
 import person_db
 
+# 调色板：为每个追踪目标分配不同颜色 (BGR)
+_PALETTE = [
+    (0, 200, 255),   # 橙
+    (0, 255, 100),   # 绿
+    (255, 100, 0),   # 蓝
+    (0, 255, 255),   # 黄
+    (255, 0, 255),   # 品红
+    (255, 255, 0),   # 青
+    (100, 200, 255), # 浅橙
+    (200, 100, 255), # 紫
+    (100, 255, 200), # 薄荷
+    (255, 200, 100), # 天蓝
+]
+
+# COCO 17 关键点骨骼连接
+_SKELETON = [
+    (0, 1), (0, 2), (1, 3), (2, 4),       # 头部
+    (5, 6), (5, 7), (7, 9), (6, 8), (8, 10),  # 手臂
+    (5, 11), (6, 12), (11, 12),             # 躯干
+    (11, 13), (13, 15), (12, 14), (14, 16), # 腿部
+]
+# 骨骼颜色 (BGR)：头/臂/躯干/腿
+_SKELETON_COLORS = [
+    (0, 200, 255), (0, 200, 255), (0, 200, 255), (0, 200, 255),
+    (0, 255, 100), (0, 255, 100), (0, 255, 100), (0, 255, 100), (0, 255, 100),
+    (255, 100, 0), (255, 100, 0), (255, 100, 0),
+    (255, 0, 255), (255, 0, 255), (255, 0, 255), (255, 0, 255),
+]
+_KP_NAMES = [
+    "nose", "l_eye", "r_eye", "l_ear", "r_ear",
+    "l_sho", "r_sho", "l_elb", "r_elb", "l_wri", "r_wri",
+    "l_hip", "r_hip", "l_kne", "r_kne", "l_ank", "r_ank",
+]
+
+
+def _pick_device():
+    """选择推理设备：GPU 优先，不可用时回退 CPU"""
+    try:
+        import torch
+        if torch.cuda.is_available():
+            return "cuda"
+    except Exception:
+        pass
+    return "cpu"
+
+
+# Debug 文字放大倍数（200%）
+DEBUG_FONT_SCALE = 2.0
+
+
+def _dtext(img, text, org, scale, color, thickness=1, lineType=cv2.LINE_AA):
+    """Debug 文字绘制：fontScale 与线宽按 DEBUG_FONT_SCALE 放大"""
+    cv2.putText(img, text, org, cv2.FONT_HERSHEY_SIMPLEX,
+                scale * DEBUG_FONT_SCALE, color,
+                max(1, int(thickness * DEBUG_FONT_SCALE * 0.6)), lineType)
+
 
 class PersonTracker:
-    """人体检测与追踪器（门线跨越统计）"""
+    """YOLOv8n 人体检测 + 质心追踪 + 门线跨越 + 人脸识别"""
 
     def __init__(self):
-        self.hog = cv2.HOGDescriptor()
-        self.hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
+        # YOLO 模型（懒加载）
+        self._yolo = None
+        self._yolo_pose = None
 
-        self.bg_subtractor = cv2.createBackgroundSubtractorMOG2(
-            history=500, varThreshold=36, detectShadows=True)
-
-        # 追踪对象: {track_id: {...}}
+        # 追踪状态
         self.tracks = {}
         self.next_track_id = 1
         self.track_timeout = 2.0
+        self._max_dist = 150
 
-        # 门线参数（顺时针旋转45°，Y轴上移）
+        # 门线参数（顺时针旋转45°，上端缩短）
         self.door_line_ratio = 0.234
-        self.door_line_angle = 45     # 顺时针旋转角度（度）
+        self.door_line_angle = 45
         self.cross_zone_margin = 0.10
+        self._line_start_x_ratio = 0.20
 
-        # 进出事件
-        self.recent_events = deque(maxlen=20)
-
-        # 帧节流
+        # 检测频率
         self.frame_count = 0
-        self.detect_interval = 10
+        self.detect_interval = 3
+
+        # 事件
+        self.recent_events = deque(maxlen=50)
 
         # 坐标缩放
         self._scale_x = 1.0
         self._scale_y = 1.0
 
-        self._last_detected_count = -1
+        # 人脸识别器（由 app.py 注入）
+        self.face_recognizer = None
 
+        # 最近一次人脸检测结果（供 debug 流使用）
+        self._last_face_results = []
+
+        # 实时识别数据（供前端识别卡使用）
+        self._live_detection = {
+            "face_jpeg": None,       # 人脸裁剪 JPEG bytes
+            "face_bbox": None,
+            "name": None,
+            "person_id": None,
+            "similarity": None,
+            "det_score": 0,
+            "face_last_seen": None,  # 上次识别到人脸的时间
+            "face_live": False,      # 当前帧是否实时检测到人脸
+            "pose_kp_count": 0,      # 检测到的关键点数
+            "pose_desc": "",         # 姿态描述
+            "direction": None,       # enter/exit/None
+            "zone": None,            # outside/inside/middle
+            "track_id": None,
+            "timestamp": None,
+        }
+
+    def _ensure_yolo(self):
+        if self._yolo is not None:
+            return True
+        try:
+            from ultralytics import YOLO
+            self._yolo = YOLO("yolov8n.pt")
+            self._yolo.to(_pick_device())
+            print(f"[Tracker] YOLOv8n 模型加载成功 ({self._yolo.device})")
+            return True
+        except Exception as e:
+            print(f"[Tracker] YOLO 加载失败: {e}")
+            return False
+
+    def _ensure_yolo_pose(self):
+        if self._yolo_pose is not None:
+            return True
+        try:
+            from ultralytics import YOLO
+            self._yolo_pose = YOLO("yolo11n-pose.pt")
+            self._yolo_pose.to(_pick_device())
+            print(f"[Tracker] YOLO11n-pose 模型加载成功 ({self._yolo_pose.device})")
+            return True
+        except Exception as e:
+            print(f"[Tracker] YOLO-pose 加载失败: {e}")
+            return False
+
+    # ============================================================
+    # 门线几何
+    # ============================================================
     def _door_line_y(self, x, w, h):
         """计算旋转门线在给定 x 处的 y 坐标"""
         center_y = h * self.door_line_ratio
@@ -53,22 +160,34 @@ class PersonTracker:
         return center_y + (x - w / 2) * slope
 
     def _door_line_endpoints(self, w, h):
-        """获取旋转门线的两端点（上端缩短，不从左边缘开始）"""
-        x_start = int(w * 0.20)  # 左端从20%处开始（缩短上端）
+        """获取旋转门线的两端点（上端缩短）"""
+        x_start = int(w * self._line_start_x_ratio)
         y_left = self._door_line_y(x_start, w, h)
         y_right = self._door_line_y(w, w, h)
         return (x_start, int(y_left)), (w, int(y_right))
 
+    def _point_zone(self, cx, cy, w, h):
+        """判断点在门线的哪个区域"""
+        zone_margin = int(h * self.cross_zone_margin)
+        line_y = self._door_line_y(cx, w, h)
+        if cy < (line_y - zone_margin):
+            return "outside"
+        elif cy > (line_y + zone_margin):
+            return "inside"
+        return "middle"
+
+    # ============================================================
+    # 核心处理
+    # ============================================================
     def process_frame(self, frame, original_frame=None):
         """
-        处理视频帧：检测人体、追踪、判断门线跨越
-        frame: 缩小后的帧（480x270）
-        original_frame: 原始分辨率帧（未使用，保留接口兼容）
+        处理一帧：YOLO 检测 → 质心追踪 → 门线跨越 → 人脸识别
+        frame: 480x270 小帧
+        original_frame: 原始分辨率帧（用于人脸识别）
         返回: (None, events)
         """
         h, w = frame.shape[:2]
         events = []
-
         self.frame_count += 1
 
         if original_frame is not None:
@@ -78,76 +197,46 @@ class PersonTracker:
             self._scale_x = 1.0
             self._scale_y = 1.0
 
-        # 每 N 帧检测一次
+        # YOLO 检测（每 N 帧一次）
         if self.frame_count % self.detect_interval == 0:
-            detected = self._detect_persons(frame)
-            if len(detected) != self._last_detected_count:
-                if detected:
-                    print(f"[Tracker] 检测到 {len(detected)} 人")
-                self._last_detected_count = len(detected)
-            self._update_tracks(detected)
+            detections = self._detect_persons(frame)
+            self._update_tracks(detections)
 
         # 门线跨越判定
-        events = self._check_crossings(h, w)
+        events = self._check_crossings(h, w, original_frame)
 
-        # 清理过期
+        # 清理过期轨迹
         self._cleanup_tracks()
 
         return None, events
 
     def _detect_persons(self, frame):
-        """检测帧中的人体，返回 [(x, y, w, h, conf), ...]"""
-        persons = []
-
-        # HOG 行人检测（提高 hitThreshold 减少误检）
+        """YOLO 人体检测，返回 [(x, y, w, h, conf), ...]"""
+        if not self._ensure_yolo():
+            return []
         try:
-            hog_persons, weights = self.hog.detectMultiScale(
-                frame, winStride=(8, 8), padding=(16, 16), scale=1.05,
-                hitThreshold=1.5)
-            for i, (x, y, w, h) in enumerate(hog_persons):
-                if w > 40 and h > 80 and weights[i] > 1.0:
-                    persons.append((x, y, w, h, 0.8))
-        except Exception:
-            pass
-
-        # 背景减除补充（提高面积阈值）
-        fg_mask = self.bg_subtractor.apply(frame)
-        fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
-        fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
-
-        contours, _ = cv2.findContours(fg_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        for cnt in contours:
-            area = cv2.contourArea(cnt)
-            if area > 4000:
-                x, y, cw, ch = cv2.boundingRect(cnt)
-                if cw > 40 and ch > 80:
-                    overlap = False
-                    for (hx, hy, hw, hh, _) in persons:
-                        if self._iou((x, y, cw, ch), (hx, hy, hw, hh)) > 0.3:
-                            overlap = True
-                            break
-                    if not overlap:
-                        persons.append((x, y, cw, ch, 0.6))
-
-        return persons
-
-    def _iou(self, box1, box2):
-        x1, y1, w1, h1 = box1
-        x2, y2, w2, h2 = box2
-        xi1, yi1 = max(x1, x2), max(y1, y2)
-        xi2, yi2 = min(x1 + w1, x2 + w2), min(y1 + h1, y2 + h2)
-        inter = max(0, xi2 - xi1) * max(0, yi2 - yi1)
-        union = w1 * h1 + w2 * h2 - inter
-        return inter / union if union > 0 else 0
+            results = self._yolo(frame, classes=[0], conf=0.4, verbose=False)
+            boxes = []
+            for r in results:
+                for box in r.boxes:
+                    x1, y1, x2, y2 = box.xyxy[0].tolist()
+                    conf = float(box.conf[0])
+                    bw = int(x2 - x1)
+                    bh = int(y2 - y1)
+                    boxes.append((int(x1), int(y1), bw, bh, conf))
+            return boxes
+        except Exception as e:
+            print(f"[Tracker] YOLO 推理异常: {e}")
+            return []
 
     def _update_tracks(self, detected_persons):
-        """将检测结果与现有追踪匹配"""
+        """质心最近邻匹配追踪"""
         now = time.time()
         matched = set()
 
         for dp in detected_persons:
-            x, y, w, h, conf = dp
-            centroid = (x + w // 2, y + h // 2)
+            x, y, bw, bh, conf = dp
+            centroid = (x + bw // 2, y + bh // 2)
 
             best_tid = None
             best_dist = float('inf')
@@ -157,14 +246,15 @@ class PersonTracker:
                     continue
                 tc = track["centroid"]
                 dist = np.sqrt((centroid[0] - tc[0]) ** 2 + (centroid[1] - tc[1]) ** 2)
-                if dist < best_dist and dist < 150:
+                if dist < best_dist and dist < self._max_dist:
                     best_dist = dist
                     best_tid = tid
 
             if best_tid is not None:
                 track = self.tracks[best_tid]
-                track["bbox"] = (x, y, w, h)
+                track["bbox"] = (x, y, bw, bh)
                 track["centroid"] = centroid
+                track["conf"] = conf
                 track["last_seen"] = now
                 track["path"].append(centroid)
                 matched.add(best_tid)
@@ -173,19 +263,22 @@ class PersonTracker:
                 self.next_track_id += 1
                 self.tracks[tid] = {
                     "centroid": centroid,
-                    "bbox": (x, y, w, h),
+                    "bbox": (x, y, bw, bh),
+                    "conf": conf,
                     "last_seen": now,
                     "first_seen": now,
                     "direction": None,
                     "crossed": False,
                     "zone": None,
-                    "path": deque(maxlen=30),
+                    "prev_zone": None,
+                    "path": deque([centroid], maxlen=60),
+                    "color": _PALETTE[tid % len(_PALETTE)],
+                    "name": None,
+                    "person_id": None,
                 }
-                self.tracks[tid]["path"].append(centroid)
 
-    def _check_crossings(self, frame_h, frame_w):
-        """基于人体 bbox 中心点跨越旋转门线判定进出"""
-        zone_margin = int(frame_h * self.cross_zone_margin)
+    def _check_crossings(self, frame_h, frame_w, original_frame=None):
+        """门线跨越判定 + 人脸识别"""
         events = []
 
         for tid, track in list(self.tracks.items()):
@@ -193,12 +286,8 @@ class PersonTracker:
                 continue
 
             cx, cy = track["centroid"]
-            # 旋转门线在该 x 处的 y
-            line_y = self._door_line_y(cx, frame_w, frame_h)
-
-            current_zone = "outside" if cy < (line_y - zone_margin) else (
-                "inside" if cy > (line_y + zone_margin) else "middle")
-            prev_zone = track.get("zone")
+            current_zone = self._point_zone(cx, cy, frame_w, frame_h)
+            prev_zone = track.get("prev_zone")
             track["zone"] = current_zone
 
             if prev_zone and prev_zone != current_zone:
@@ -209,32 +298,81 @@ class PersonTracker:
                     track["crossed"] = True
                     direction = "exit"
                 else:
+                    track["prev_zone"] = current_zone
                     continue
 
                 track["direction"] = direction
-                event = self._create_event(tid, track, direction)
+                event = self._create_event(tid, track, direction, original_frame)
                 if event:
                     events.append(event)
                     self.recent_events.append(event)
                 print(f"[Tracker] Track#{tid} {direction}")
 
+            track["prev_zone"] = current_zone
+
         return events
 
-    def _create_event(self, tid, track, direction):
-        """创建进出事件并写入数据库"""
+    def _create_event(self, tid, track, direction, original_frame=None):
+        """创建进出事件，尝试人脸识别确认身份"""
         now = datetime.now()
         person_name = f"人员#{tid}"
+        person_id = None
+        is_stranger = 1
+        confidence = track.get("conf", 0.5)
+        face_photo_path = None
 
+        # 人脸识别
+        if original_frame is not None and self.face_recognizer is not None:
+            try:
+                x, y, bw, bh = track["bbox"]
+                sx, sy = self._scale_x, self._scale_y
+                ox1 = int(x * sx)
+                oy1 = int(y * sy)
+                ox2 = int((x + bw) * sx)
+                oy2 = int((y + bh) * sy)
+                sh, sw = original_frame.shape[:2]
+                # 人体框上部 35% 作为人脸搜索区
+                head_h = int((oy2 - oy1) * 0.35)
+                face_region = original_frame[
+                    max(0, oy1 - 10):min(sh, oy1 + head_h),
+                    max(0, ox1):min(sw, ox2)
+                ]
+                if face_region.size > 0:
+                    faces = self.face_recognizer.recognize(face_region)
+                    if faces:
+                        best = max(faces, key=lambda f: f["det_score"])
+                        person_name = best["name"]
+                        person_id = best["person_id"]
+                        is_stranger = 0 if person_id else 1
+                        if best.get("similarity"):
+                            confidence = best["similarity"]
+                        # 保存人脸截图
+                        face_jpeg = self.face_recognizer.crop_face(face_region, best["bbox"])
+                        if face_jpeg:
+                            ts = now.strftime("%Y%m%d_%H%M%S")
+                            fname = f"cross_{tid}_{direction}_{ts}.jpg"
+                            fdir = os.path.join(os.path.dirname(__file__), "data", "faces")
+                            os.makedirs(fdir, exist_ok=True)
+                            fpath = os.path.join(fdir, fname)
+                            with open(fpath, "wb") as f:
+                                f.write(face_jpeg)
+                            face_photo_path = f"data/faces/{fname}"
+            except Exception as e:
+                print(f"[Tracker] 人脸识别异常: {e}")
+
+        track["name"] = person_name
+        track["person_id"] = person_id
+
+        # 写入数据库
         try:
             record_id = person_db.insert_access_record(
-                person_id=None,
+                person_id=person_id,
                 person_name=person_name,
                 direction=direction,
-                confidence=0.85,
-                face_photo_path=None,
-                is_stranger=1
+                confidence=confidence,
+                face_photo_path=face_photo_path,
+                is_stranger=is_stranger,
             )
-
             if direction == "enter":
                 person_db.upsert_daily_personnel()
             else:
@@ -243,10 +381,12 @@ class PersonTracker:
             return {
                 "id": record_id,
                 "type": direction,
-                "person_id": None,
+                "person_id": person_id,
                 "person_name": person_name,
-                "is_stranger": True,
+                "is_stranger": bool(is_stranger),
                 "direction": direction,
+                "confidence": round(confidence, 3),
+                "face_photo": face_photo_path,
                 "timestamp": now.strftime("%Y-%m-%d %H:%M:%S"),
             }
         except Exception as e:
@@ -260,72 +400,80 @@ class PersonTracker:
         for tid in expired:
             del self.tracks[tid]
 
-    # ================================================================
-    # 主帧叠加：人体框 + 方向箭头 + 门线（轻量）
-    # ================================================================
+    # ============================================================
+    # 主帧叠加
+    # ============================================================
     def overlay_bodies(self, frame):
-        """在原始帧上叠加人体框和方向箭头"""
+        """主帧叠加：人体框 + 彩色轨迹 + 方向箭头 + 门线"""
         h, w = frame.shape[:2]
         sx, sy = self._scale_x, self._scale_y
 
-        # 旋转门线
+        # 门线
         pt1, pt2 = self._door_line_endpoints(w, h)
         cv2.line(frame, pt1, pt2, (0, 255, 255), 1, cv2.LINE_AA)
 
         for tid, track in self.tracks.items():
             x, y, bw, bh = track["bbox"]
-            # 映射到原帧坐标
             ox, oy = int(x * sx), int(y * sy)
             ow, oh = int(bw * sx), int(bh * sy)
+            color = track["color"]
 
-            direction = track.get("direction")
-            if direction == "enter":
-                color = (0, 255, 100)
-            elif direction == "exit":
-                color = (0, 100, 255)
-            else:
-                color = (200, 200, 200)
-
+            # 人体框
             cv2.rectangle(frame, (ox, oy), (ox + ow, oy + oh), color, 2)
 
-            # track_id 标签
-            label = f"#{tid}"
+            # 标签
+            label = track.get("name") or f"#{tid}"
             cv2.putText(frame, label, (ox, oy - 6),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1, cv2.LINE_AA)
 
-            # 方向箭头（跨越后显示）
+            # 彩色轨迹
+            path = track["path"]
+            if len(path) >= 2:
+                pts = np.array([(int(px * sx), int(py * sy)) for px, py in path], np.int32)
+                for i in range(1, len(pts)):
+                    alpha = i / len(pts)
+                    c = tuple(int(v * alpha) for v in color)
+                    cv2.line(frame, tuple(pts[i - 1]), tuple(pts[i]), c, 2, cv2.LINE_AA)
+
+            # 质心
+            cx = ox + ow // 2
+            cy = oy + oh // 2
+            cv2.circle(frame, (cx, cy), 4, color, -1)
+
+            # 方向箭头
+            direction = track.get("direction")
             if direction:
-                cx = ox + ow // 2
-                cy_arrow = oy + oh // 2
+                arrow_color = (0, 255, 100) if direction == "enter" else (0, 100, 255)
                 if direction == "enter":
-                    cv2.arrowedLine(frame, (cx, cy_arrow - 20), (cx, cy_arrow + 20),
-                                    (0, 255, 100), 2, tipLength=0.4)
+                    cv2.arrowedLine(frame, (cx, cy - 20), (cx, cy + 20),
+                                    arrow_color, 2, tipLength=0.4)
                 else:
-                    cv2.arrowedLine(frame, (cx, cy_arrow + 20), (cx, cy_arrow - 20),
-                                    (0, 100, 255), 2, tipLength=0.4)
+                    cv2.arrowedLine(frame, (cx, cy + 20), (cx, cy - 20),
+                                    arrow_color, 2, tipLength=0.4)
 
         return frame
 
-    # ================================================================
-    # 调试帧：全量门线调试信息
-    # ================================================================
+    # ============================================================
+    # Debug 帧生成（3路）
+    # ============================================================
     def generate_debug_frame(self, frame):
-        """生成门线调试帧：区域着色 + 旋转门线 + 框 + 轨迹 + 箭头 + 参数面板"""
+        """Debug 流1：门线区域着色 + 轨迹 + 参数面板"""
         h, w = frame.shape[:2]
-        debug = frame.copy()
         sx, sy = self._scale_x, self._scale_y
+        debug = frame.copy()
 
-        # 旋转门线端点（上端缩短）
-        x_start = int(w * 0.20)
+        x_start = int(w * self._line_start_x_ratio)
         y_left = int(self._door_line_y(x_start, w, h))
         y_right = int(self._door_line_y(w, w, h))
         zone_margin = int(h * self.cross_zone_margin)
 
-        # 区域着色（旋转门线的上方=outside，下方=inside）
+        # 区域着色
         overlay = debug.copy()
-        pts_out = np.array([(x_start, 0), (w, 0), (w, y_right - zone_margin), (x_start, y_left - zone_margin)], np.int32)
+        pts_out = np.array([(x_start, 0), (w, 0), (w, y_right - zone_margin),
+                            (x_start, y_left - zone_margin)], np.int32)
         cv2.fillPoly(overlay, [pts_out], (255, 100, 0))
-        pts_in = np.array([(x_start, y_left + zone_margin), (w, y_right + zone_margin), (w, h), (x_start, h)], np.int32)
+        pts_in = np.array([(x_start, y_left + zone_margin), (w, y_right + zone_margin),
+                           (w, h), (x_start, h)], np.int32)
         cv2.fillPoly(overlay, [pts_in], (0, 150, 0))
         pts_mid = np.array([(x_start, y_left - zone_margin), (w, y_right - zone_margin),
                             (w, y_right + zone_margin), (x_start, y_left + zone_margin)], np.int32)
@@ -333,103 +481,343 @@ class PersonTracker:
         debug = cv2.addWeighted(overlay, 0.15, debug, 0.85, 0)
 
         # 区域标签
-        cv2.putText(debug, "OUTSIDE", (x_start + 5, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 150, 50), 1)
-        cv2.putText(debug, "MIDDLE", (x_start + 5, (y_left + y_right) // 2), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
-        cv2.putText(debug, "INSIDE", (x_start + 5, h - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 200, 50), 1)
+        _dtext(debug, "OUTSIDE", (x_start + 5, 30), 0.5, (255, 150, 50))
+        _dtext(debug, "INSIDE", (x_start + 5, h - 15), 0.5, (0, 200, 50))
 
-        # 旋转门线（粗，缩短上端）
+        # 门线
         cv2.line(debug, (x_start, y_left), (w, y_right), (0, 255, 255), 3, cv2.LINE_AA)
-        cv2.putText(debug, f"DOOR LINE angle={self.door_line_angle}° ratio={self.door_line_ratio:.3f}",
-                    (x_start + 10, min(y_left, y_right) - 10),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 255), 1)
+        cv2.line(debug, (x_start, y_left - zone_margin), (w, y_right - zone_margin),
+                 (255, 100, 0), 1, cv2.LINE_AA)
+        cv2.line(debug, (x_start, y_left + zone_margin), (w, y_right + zone_margin),
+                 (0, 150, 0), 1, cv2.LINE_AA)
 
-        # zone 边界线（旋转，缩短）
-        cv2.line(debug, (x_start, y_left - zone_margin), (w, y_right - zone_margin), (255, 100, 0), 1, cv2.LINE_AA)
-        cv2.line(debug, (x_start, y_left + zone_margin), (w, y_right + zone_margin), (0, 150, 0), 1, cv2.LINE_AA)
-
-        # 人体框 + 轨迹 + 箭头
+        # 轨迹 + 框
         for tid, track in self.tracks.items():
             x, y, bw, bh = track["bbox"]
             ox, oy = int(x * sx), int(y * sy)
             ow, oh = int(bw * sx), int(bh * sy)
-
-            direction = track.get("direction")
+            color = track["color"]
             zone_state = track.get("zone", "?")
 
-            if direction == "enter":
-                color = (0, 255, 100)
-            elif direction == "exit":
-                color = (0, 100, 255)
-            else:
-                color = (255, 255, 255)
-
-            # 检测框
             cv2.rectangle(debug, (ox, oy), (ox + ow, oy + oh), color, 2)
-
-            # 标签
             label = f"#{tid} [{zone_state}]"
-            if direction:
-                label += f" {direction}"
-            cv2.putText(debug, label, (ox, oy - 8),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.4, color, 1)
+            if track.get("direction"):
+                label += f" {track['direction']}"
+            _dtext(debug, label, (ox, oy - 8), 0.4, color)
 
-            # 质心
-            cx, cy = int(track["centroid"][0] * sx), int(track["centroid"][1] * sy)
-            cv2.circle(debug, (cx, cy), 4, color, -1)
-
-            # 轨迹
+            # 彩色轨迹
             path = track["path"]
             if len(path) >= 2:
                 pts = np.array([(int(px * sx), int(py * sy)) for px, py in path], np.int32)
-                pts = pts.reshape((-1, 1, 2))
-                cv2.polylines(debug, [pts], False, color, 1, cv2.LINE_AA)
+                for i in range(1, len(pts)):
+                    alpha = i / len(pts)
+                    c = tuple(int(v * alpha) for v in color)
+                    cv2.line(debug, tuple(pts[i - 1]), tuple(pts[i]), c, 2, cv2.LINE_AA)
 
-            # 方向箭头
-            if direction:
-                if direction == "enter":
-                    cv2.arrowedLine(debug, (cx, cy - 25), (cx, cy + 25),
-                                    (0, 255, 100), 3, tipLength=0.35)
-                else:
-                    cv2.arrowedLine(debug, (cx, cy + 25), (cx, cy - 25),
-                                    (0, 100, 255), 3, tipLength=0.35)
+            cx, cy = int(track["centroid"][0] * sx), int(track["centroid"][1] * sy)
+            cv2.circle(debug, (cx, cy), 5, color, -1)
 
-        # 参数面板（右上角）
-        panel_lines = [
-            f"door_line_ratio: {self.door_line_ratio:.2f}",
-            f"cross_zone_margin: {self.cross_zone_margin:.2f}",
+        # 参数面板
+        panel = [
+            f"door_line_ratio: {self.door_line_ratio:.3f}",
+            f"angle: {self.door_line_angle}deg",
+            f"zone_margin: {self.cross_zone_margin:.2f}",
             f"detect_interval: {self.detect_interval}",
             f"active_tracks: {len(self.tracks)}",
-            f"frame_count: {self.frame_count}",
-            f"scale: {sx:.2f}x{sy:.2f}",
         ]
-        py = 15
-        for line in panel_lines:
-            cv2.putText(debug, line, (w - 260, py),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.4, (200, 200, 200), 1)
-            py += 18
+        line_h = int(18 * DEBUG_FONT_SCALE * 0.6)
+        py = int(15 * DEBUG_FONT_SCALE * 0.6)
+        for line in panel:
+            _dtext(debug, line, (w - int(260 * DEBUG_FONT_SCALE * 0.6), py), 0.4, (200, 200, 200))
+            py += line_h
 
-        # 标题
-        cv2.putText(debug, "TRACKER DEBUG", (10, h - 30),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
-
+        _dtext(debug, "DEBUG 1: Door Line + Tracker", (10, h - 30), 0.5, (0, 255, 255))
         return debug
 
-    # ================================================================
+    def generate_body_debug_frame(self, frame):
+        """Debug 流2：YOLO 人体框 + 彩色质心轨迹（暗化实际画面）"""
+        h, w = frame.shape[:2]
+        sx, sy = self._scale_x, self._scale_y
+        # 暗化实际画面作为背景（而非纯黑）
+        debug = cv2.addWeighted(frame, 0.3, np.zeros_like(frame), 0.7, 0)
+
+        # 门线
+        pt1, pt2 = self._door_line_endpoints(w, h)
+        cv2.line(debug, pt1, pt2, (0, 200, 255), 1, cv2.LINE_AA)
+
+        for tid, track in self.tracks.items():
+            x, y, bw, bh = track["bbox"]
+            ox, oy = int(x * sx), int(y * sy)
+            ow, oh = int(bw * sx), int(bh * sy)
+            color = track["color"]
+
+            # 彩色轨迹（渐隐）
+            path = track["path"]
+            if len(path) >= 2:
+                pts = np.array([(int(px * sx), int(py * sy)) for px, py in path], np.int32)
+                for i in range(1, len(pts)):
+                    alpha = i / len(pts)
+                    c = tuple(int(v * alpha) for v in color)
+                    cv2.line(debug, tuple(pts[i - 1]), tuple(pts[i]), c, 2, cv2.LINE_AA)
+
+            # 质心（大圆 + 光环）
+            cx, cy = int(track["centroid"][0] * sx), int(track["centroid"][1] * sy)
+            cv2.circle(debug, (cx, cy), 6, color, -1)
+            cv2.circle(debug, (cx, cy), 12, color, 1)
+
+            # 人体框
+            cv2.rectangle(debug, (ox, oy), (ox + ow, oy + oh), color, 2)
+            label = track.get("name") or f"#{tid}"
+            conf = track.get("conf", 0)
+            _dtext(debug, f"{label} {conf:.0%}", (ox, oy - 8), 0.45, color)
+
+        _dtext(debug, "DEBUG 2: YOLO Body + Trajectory", (10, 30), 0.5, (0, 200, 255))
+        _dtext(debug, f"Tracks: {len(self.tracks)}", (10, 60), 0.4, (150, 150, 150))
+        if not self.tracks:
+            _dtext(debug, "No persons detected", (w // 2 - 100, h // 2), 0.6, (80, 80, 80))
+        return debug
+
+    def generate_face_debug_frame(self, frame):
+        """Debug 流3：InsightFace 人脸识别叠加"""
+        h, w = frame.shape[:2]
+        debug = frame.copy()
+
+        if self._last_face_results and self.face_recognizer:
+            debug = self.face_recognizer.draw_overlay(debug, self._last_face_results)
+
+        _dtext(debug, "DEBUG 3: InsightFace", (10, 30), 0.5, (0, 200, 255))
+        n_faces = len(self._last_face_results) if self._last_face_results else 0
+        _dtext(debug, f"Faces: {n_faces}", (10, 60), 0.4, (150, 150, 150))
+        model_ok = self.face_recognizer and self.face_recognizer.ready
+        _dtext(debug, f"Model: {'READY' if model_ok else 'LOADING'}", (10, 84), 0.35, (100, 200, 100))
+        return debug
+
+    def run_face_detection(self, frame):
+        """对当前帧运行人脸检测（供 debug 流3 使用，独立于跨越事件）"""
+        if self.face_recognizer is None:
+            self._last_face_results = []
+            return
+        try:
+            self._last_face_results = self.face_recognizer.recognize(frame)
+        except Exception:
+            self._last_face_results = []
+
+    # ============================================================
+    # 实时识别（供前端识别卡）
+    # ============================================================
+    def run_live_detection(self, frame):
+        """运行人脸+姿态+进出推测，存储到 _live_detection"""
+        ld = self._live_detection
+        ld["timestamp"] = datetime.now().strftime("%H:%M:%S")
+
+        # ---- 人脸（保留上一个识别到的人，无人脸时不清空）----
+        if self.face_recognizer:
+            try:
+                faces = self.face_recognizer.recognize(frame)
+                if faces:
+                    best = max(faces, key=lambda f: f["det_score"])
+                    ld["name"] = best["name"]
+                    ld["person_id"] = best["person_id"]
+                    ld["similarity"] = best.get("similarity")
+                    ld["det_score"] = best["det_score"]
+                    ld["face_bbox"] = best["bbox"]
+                    face_jpeg = self.face_recognizer.crop_face(frame, best["bbox"])
+                    if face_jpeg:
+                        ld["face_jpeg"] = face_jpeg
+                    ld["face_last_seen"] = datetime.now().strftime("%H:%M:%S")
+                    ld["face_live"] = True
+                else:
+                    # 无人脸：标记为非实时，但保留上次识别的身份与照片
+                    ld["face_live"] = False
+            except Exception:
+                pass
+
+        # ---- 姿态 ----
+        if self._ensure_yolo_pose():
+            try:
+                results = self._yolo_pose(frame, conf=0.4, verbose=False)
+                best_kp = 0
+                best_desc = ""
+                for r in results:
+                    if r.keypoints is None:
+                        continue
+                    for kps in r.keypoints:
+                        conf = kps.conf[0].tolist() if kps.conf is not None else [0] * 17
+                        cnt = sum(1 for c in conf if c > 0.3)
+                        if cnt > best_kp:
+                            best_kp = cnt
+                            best_desc = self._describe_pose(conf, kps.xy[0].tolist())
+                ld["pose_kp_count"] = best_kp
+                ld["pose_desc"] = best_desc
+            except Exception:
+                pass
+
+        # ---- 进出推测（取最活跃轨迹）----
+        if self.tracks:
+            # 选最近更新的轨迹
+            active = max(self.tracks.values(), key=lambda t: t["last_seen"])
+            ld["zone"] = active.get("zone")
+            ld["direction"] = active.get("direction")
+            ld["track_id"] = next(
+                (tid for tid, t in self.tracks.items() if t is active), None
+            )
+        else:
+            ld["zone"] = None
+            ld["direction"] = None
+            ld["track_id"] = None
+
+    @staticmethod
+    def _describe_pose(conf, xy):
+        """根据关键点生成姿态描述"""
+        visible = [i for i, c in enumerate(conf) if c > 0.3]
+        if len(visible) < 5:
+            return "部分可见"
+        # 手腕高于肩膀 → 举手
+        l_wrist, r_wrist = 9, 10
+        l_sho, r_sho = 5, 6
+        hands_up = False
+        if l_wrist in visible and l_sho in visible and xy[l_wrist][1] < xy[l_sho][1] - 20:
+            hands_up = True
+        if r_wrist in visible and r_sho in visible and xy[r_wrist][1] < xy[r_sho][1] - 20:
+            hands_up = True
+        if hands_up:
+            return "举手"
+        # 臀部接近脚踝 → 蹲下
+        l_hip, l_ank = 11, 15
+        r_hip, r_ank = 12, 16
+        if l_hip in visible and l_ank in visible:
+            if abs(xy[l_hip][1] - xy[l_ank][1]) < 60:
+                return "蹲下"
+        if r_hip in visible and r_ank in visible:
+            if abs(xy[r_hip][1] - xy[r_ank][1]) < 60:
+                return "蹲下"
+        # 膝盖弯曲角度大 → 行走
+        l_kne = 13
+        if l_hip in visible and l_kne in visible and l_ank in visible:
+            hip_y, kne_y, ank_y = xy[l_hip][1], xy[l_kne][1], xy[l_ank][1]
+            if kne_y < (hip_y + ank_y) / 2 - 15:
+                return "行走"
+        return "站立"
+
+    def get_live_detection(self):
+        """返回实时识别数据（不含 face_jpeg）"""
+        ld = self._live_detection
+        return {
+            "name": ld["name"],
+            "person_id": ld["person_id"],
+            "similarity": ld["similarity"],
+            "det_score": ld["det_score"],
+            "has_face": ld["face_jpeg"] is not None,
+            "face_live": ld["face_live"],
+            "face_last_seen": ld["face_last_seen"],
+            "pose_kp_count": ld["pose_kp_count"],
+            "pose_desc": ld["pose_desc"],
+            "direction": ld["direction"],
+            "zone": ld["zone"],
+            "track_id": ld["track_id"],
+            "timestamp": ld["timestamp"],
+        }
+
+    def get_live_face_jpeg(self):
+        """返回最新人脸裁剪 JPEG bytes"""
+        return self._live_detection.get("face_jpeg")
+
+    # ============================================================
+    # Pose 骨骼检测
+    # ============================================================
+    def generate_pose_debug_frame(self, frame):
+        """Debug 流4：YOLO11-pose 人体骨骼"""
+        h, w = frame.shape[:2]
+        debug = cv2.addWeighted(frame, 0.4, np.zeros_like(frame), 0.6, 0)
+
+        if self._ensure_yolo_pose():
+            try:
+                results = self._yolo_pose(frame, conf=0.4, verbose=False)
+                for r in results:
+                    if r.keypoints is None:
+                        continue
+                    for kps in r.keypoints:
+                        xy = kps.xy[0].tolist()      # [[x,y], ...] 17个点
+                        conf = kps.conf[0].tolist() if kps.conf is not None else [0] * 17
+                        # 画骨骼连线
+                        for i, (a, b) in enumerate(_SKELETON):
+                            if conf[a] > 0.3 and conf[b] > 0.3:
+                                pa = (int(xy[a][0]), int(xy[a][1]))
+                                pb = (int(xy[b][0]), int(xy[b][1]))
+                                cv2.line(debug, pa, pb, _SKELETON_COLORS[i], 2, cv2.LINE_AA)
+                        # 画关键点
+                        for j, (x, y) in enumerate(xy):
+                            if conf[j] > 0.3:
+                                cv2.circle(debug, (int(x), int(y)), 3, (0, 255, 255), -1)
+            except Exception as e:
+                _dtext(debug, f"Pose error: {e}", (10, h - 10), 0.35, (0, 0, 255))
+
+        _dtext(debug, "DEBUG 4: YOLO11-Pose Skeleton", (10, 30), 0.5, (0, 200, 255))
+        return debug
+
+    # ============================================================
+    # 四画面合成 Debug + 单面板
+    # ============================================================
+    def generate_debug_panel(self, frame, panel, door_detector=None):
+        """生成单个调试面板（full 分辨率）。panel: door/face/body/pose"""
+        if panel == "door":
+            p = self.generate_debug_frame(frame)
+            if door_detector:
+                p = door_detector.draw_rois(p)  # 门扇/门缝 ROI 画在门面板内
+            return p
+        elif panel == "face":
+            return self.generate_face_debug_frame(frame)
+        elif panel == "body":
+            return self.generate_body_debug_frame(frame)
+        elif panel == "pose":
+            return self.generate_pose_debug_frame(frame)
+        return self.generate_debug_frame(frame)
+
+    def generate_combined_debug_frame(self, frame, door_detector=None):
+        """2×2 四画面：门线 | 人脸 | 人体 | 骨骼"""
+        h, w = frame.shape[:2]
+        pw, ph = w // 2, h // 2
+
+        # 生成四个子画面（门 ROI 画在门面板内）
+        p1 = self.generate_debug_panel(frame, "door", door_detector)
+        p2 = self.generate_debug_panel(frame, "face", door_detector)
+        p3 = self.generate_debug_panel(frame, "body", door_detector)
+        p4 = self.generate_debug_panel(frame, "pose", door_detector)
+
+        # 缩放到子画面尺寸
+        def _resize(p):
+            return cv2.resize(p, (pw, ph), interpolation=cv2.INTER_AREA)
+
+        p1, p2, p3, p4 = _resize(p1), _resize(p2), _resize(p3), _resize(p4)
+
+        # 拼接 2×2
+        top = np.hstack([p1, p2])
+        bottom = np.hstack([p3, p4])
+        combined = np.vstack([top, bottom])
+
+        # 分隔线
+        cv2.line(combined, (pw, 0), (pw, h), (0, 200, 255), 2)
+        cv2.line(combined, (0, ph), (w, ph), (0, 200, 255), 2)
+
+        # 中央标题
+        _dtext(combined, "4-IN-1 DEBUG", (pw - 60, ph - 8), 0.45, (0, 200, 255))
+        return combined
+
+    # ============================================================
     # 查询接口
-    # ================================================================
+    # ============================================================
     def get_tracked_persons(self):
-        """获取当前追踪中的人员"""
         result = []
         for tid, track in self.tracks.items():
             x, y, bw, bh = track["bbox"]
             result.append({
                 "track_id": tid,
-                "person_id": None,
-                "person_name": f"人员#{tid}",
+                "person_id": track.get("person_id"),
+                "person_name": track.get("name") or f"人员#{tid}",
                 "bbox": [int(x), int(y), int(bw), int(bh)],
                 "direction": track.get("direction"),
                 "zone": track.get("zone"),
-                "is_stranger": True,
+                "is_stranger": track.get("person_id") is None,
             })
         return result
 

@@ -22,7 +22,8 @@ from flask_cors import CORS
 from flask_socketio import SocketIO, emit
 
 from door_detector import GlassDoorDetector
-from hik_event_reader import HikEventReader
+from door_capture import DoorCapture
+from face_recognizer import FaceRecognizer
 import db
 import person_db
 from person_tracker import PersonTracker
@@ -156,16 +157,14 @@ door_state = {
 door_detector = GlassDoorDetector()
 
 # ============================================================
-# 人员追踪器
+# 人员追踪器 + 人脸识别器
 # ============================================================
 person_tracker = PersonTracker()
+face_recognizer = FaceRecognizer()
+person_tracker.face_recognizer = face_recognizer
+door_capture = DoorCapture(DOOR_DEVICE_CONFIG, face_recognizer)
 person_events = []  # 最近的人员进出事件
 person_events_lock = threading.Lock()
-
-# ============================================================
-# 海康门禁设备事件读取器
-# ============================================================
-hik_event_reader = HikEventReader(DOOR_DEVICE_CONFIG)
 
 # ============================================================
 # 海康门禁设备 ISAPI 控制
@@ -244,19 +243,21 @@ def hik_check_connection():
 # RTSP 视频流捕获
 # ============================================================
 rtsp_frame = None          # 最新帧（bytes，含HUD叠加）
-rtsp_debug_frame = None    # 调试帧（bytes，含检测ROI标注）
+rtsp_debug_frame = None    # 调试帧（四画面合一或单面板）
 rtsp_frame_lock = threading.Lock()
 rtsp_connected = False
 rtsp_cap = None
 rtsp_thread = None
 debug_viewers = 0          # 调试流活跃观看者计数
+debug_mode = "combined"    # 调试画面模式: combined/door/face/body/pose
 detect_frame_counter = 0   # 门检测帧计数器
 
 def rtsp_capture_loop():
     """后台线程：持续从 RTSP 流读取帧"""
-    global rtsp_frame, rtsp_debug_frame, rtsp_connected, rtsp_cap, detect_frame_counter
+    global rtsp_frame, rtsp_debug_frame
+    global rtsp_connected, rtsp_cap, detect_frame_counter
 
-    rtsp_url = CAMERA_CONFIG["rtsp_sub"]  # 子码流 640x360，CPU友好
+    rtsp_url = CAMERA_CONFIG["rtsp_main"]  # 主码流，高码率推理
 
     # 缓存上次门检测结果（降频复用）
     last_scores = door_state["scores"]
@@ -305,8 +306,8 @@ def rtsp_capture_loop():
                 # ---- 记录开门事件 ----
                 record_door_event()
 
-                # ---- 人员追踪（HOG: 480x270）----
-                small_frame = cv2.resize(frame, (480, 270))
+                # ---- 人员追踪（YOLO: 960x540 高分辨率推理）----
+                small_frame = cv2.resize(frame, (960, 540))
                 _, pevents = person_tracker.process_frame(small_frame, original_frame=frame)
                 if pevents:
                     with person_events_lock:
@@ -323,6 +324,10 @@ def rtsp_capture_loop():
                     except Exception:
                         pass
 
+                # ---- 实时识别（人脸+姿态+进出推测，每5个处理帧一次）----
+                if detect_frame_counter % 15 == 0:
+                    person_tracker.run_live_detection(frame)
+
                 # ---- 人体框 + 方向箭头叠加 ----
                 frame = person_tracker.overlay_bodies(frame)
 
@@ -330,16 +335,19 @@ def rtsp_capture_loop():
                 frame = overlay_hud(frame)
 
                 # ---- 编码主帧 ----
-                _, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 75])
+                _, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
 
-                # ---- 调试帧：仅有人观看时生成（懒加载） ----
+                # ---- 调试帧：仅有人观看时生成（懒加载，按 debug_mode） ----
                 if debug_viewers > 0:
-                    tracker_debug = person_tracker.generate_debug_frame(frame)
-                    tracker_debug = door_detector.draw_rois(tracker_debug)
-                    _, debug_jpeg = cv2.imencode(".jpg", tracker_debug, [cv2.IMWRITE_JPEG_QUALITY, 50])
+                    person_tracker.run_face_detection(frame)
+                    if debug_mode == "combined":
+                        dbg = person_tracker.generate_combined_debug_frame(frame, door_detector)
+                    else:
+                        dbg = person_tracker.generate_debug_panel(frame, debug_mode, door_detector)
+                    _, dbg_jpeg = cv2.imencode(".jpg", dbg, [cv2.IMWRITE_JPEG_QUALITY, 65])
                     with rtsp_frame_lock:
                         rtsp_frame = jpeg.tobytes()
-                        rtsp_debug_frame = debug_jpeg.tobytes()
+                        rtsp_debug_frame = dbg_jpeg.tobytes()
                 else:
                     with rtsp_frame_lock:
                         rtsp_frame = jpeg.tobytes()
@@ -354,71 +362,64 @@ def rtsp_capture_loop():
             time.sleep(5)
 
 
+# 主画面 HUD 文字放大倍数（400%）
+HUD_FONT_SCALE = 4.0
+
+
 def overlay_hud(frame):
-    """在视频帧上加 HUD 信息叠加层"""
+    """在视频帧上加 HUD 信息叠加层（文字放大，右对齐防溢出）"""
     h, w = frame.shape[:2]
+    S = HUD_FONT_SCALE
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    margin = int(3 * S)
+
+    def _ht(text, org, scale, color, thickness=1):
+        cv2.putText(frame, text, org, cv2.FONT_HERSHEY_SIMPLEX, scale * S, color,
+                    max(1, int(thickness * S * 0.5)), cv2.LINE_AA)
+
+    def _ht_right(text, y, scale, color, thickness=1):
+        """右对齐到右边距，确保不超出画面"""
+        thk = max(1, int(thickness * S * 0.5))
+        (tw, _), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale * S, thk)
+        x = max(margin, w - tw - margin)
+        cv2.putText(frame, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, scale * S, color, thk, cv2.LINE_AA)
 
     # 半透明顶部栏
+    bar_h = int(11 * S)
     overlay = frame.copy()
-    cv2.rectangle(overlay, (0, 0), (w, 40), (0, 0, 0), -1)
+    cv2.rectangle(overlay, (0, 0), (w, bar_h), (0, 0, 0), -1)
     frame = cv2.addWeighted(overlay, 0.5, frame, 0.5, 0)
+    ty = int(bar_h * 0.75)
 
-    # 时间戳
-    cv2.putText(frame, timestamp, (10, 25), cv2.FONT_HERSHEY_SIMPLEX,
-                0.5, (0, 200, 255), 1, cv2.LINE_AA)
-
-    # 摄像头标识
-    cv2.putText(frame, f"CAM-01 | {CAMERA_CONFIG['ip']}", (200, 25),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 180, 255), 1, cv2.LINE_AA)
-
-    # 视觉检测结果（放大显示）
+    # 顶栏：时间戳 / 摄像头（左），门状态（右对齐）
+    _ht(timestamp, (margin, ty), 0.5, (0, 200, 255))
+    _ht(f"CAM-01 | {CAMERA_CONFIG['ip']}", (int(w * 0.30), ty), 0.5, (0, 180, 255))
     vis_detected = door_state.get("visual_detected", False)
     vis_conf = door_state.get("visual_confidence", 0)
+    status = "OPEN" if vis_detected else "CLOSED"
+    door_color = (0, 255, 100) if vis_detected else (255, 50, 50)
+    _ht_right(f"DOOR: {status}", ty, 0.5, door_color)
+
+    # 右下：AI 视觉状态（右对齐）
     vis_color = (0, 255, 100) if vis_detected else (0, 150, 255)
-    vis_status = "OPEN" if vis_detected else "CLOSED"
-    # 视觉状态大字
-    cv2.putText(frame, f"AI: {vis_status}", (w - 220, h - 80),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.9, vis_color, 2, cv2.LINE_AA)
-    cv2.putText(frame, f"conf: {vis_conf:.0%}", (w - 220, h - 55),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.45, vis_color, 1, cv2.LINE_AA)
+    _ht_right(f"AI: {status}", h - int(22 * S), 0.9, vis_color, 2)
+    _ht_right(f"conf: {vis_conf:.0%}", h - int(12 * S), 0.45, vis_color)
 
-    # 今日开门次数
+    # 左下：统计
     today_opens = door_stats.get("today_total", 0)
-    cv2.putText(frame, f"TODAY: {today_opens} opens", (10, h - 80),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 1, cv2.LINE_AA)
-
-    # 当前在内人数
+    _ht(f"TODAY: {today_opens} opens", (margin, h - int(22 * S)), 0.55, (0, 255, 255))
     try:
         inside_count = person_db.get_inside_count()
-        cv2.putText(frame, f"INSIDE: {inside_count}", (10, h - 55),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 100), 1, cv2.LINE_AA)
+        _ht(f"INSIDE: {inside_count}", (margin, h - int(12 * S)), 0.5, (0, 255, 100))
     except Exception:
         pass
 
-    # 门禁状态（统一使用视觉检测结果）
-    vis_detected = door_state.get("visual_detected", False)
-    status = "OPEN" if vis_detected else "CLOSED"
-    color = (0, 255, 100) if vis_detected else (255, 50, 50)
-    cv2.putText(frame, f"DOOR: {status}", (w - 180, 25),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv2.LINE_AA)
-
-    # 视觉检测结果小字（保留兼容）
-    vis_text = f"CV: {'OPEN' if vis_detected else 'CLOSED'} {vis_conf:.0%}"
-    cv2.putText(frame, vis_text, (w - 350, 50),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.45, vis_color, 1, cv2.LINE_AA)
-
-    # REC 标识
-    cv2.putText(frame, "REC", (10, h - 10), cv2.FONT_HERSHEY_SIMPLEX,
-                0.45, (0, 0, 255), 1, cv2.LINE_AA)
+    # 底部：REC / LIVE（左）+ 型号（右对齐）
+    _ht("REC", (margin, h - int(3 * S)), 0.45, (0, 0, 255))
     if int(time.time()) % 2 == 0:
-        cv2.circle(frame, (45, h - 14), 4, (0, 0, 255), -1)
-    cv2.putText(frame, "LIVE", (55, h - 10), cv2.FONT_HERSHEY_SIMPLEX,
-                0.45, (0, 200, 255), 1, cv2.LINE_AA)
-
-    # 底部型号
-    cv2.putText(frame, "DS-2CD1345V2-LA", (w - 180, h - 10),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 150, 255), 1, cv2.LINE_AA)
+        cv2.circle(frame, (int(margin + 12 * S), h - int(4 * S)), max(2, int(1.2 * S)), (0, 0, 255), -1)
+    _ht("LIVE", (int(margin + 16 * S), h - int(3 * S)), 0.45, (0, 200, 255))
+    _ht_right("DS-2CD1345V2-LA", h - int(3 * S), 0.45, (0, 150, 255))
 
     return frame
 
@@ -599,11 +600,41 @@ def camera_stream():
 
 @app.route("/api/camera/debug/stream")
 def camera_debug_stream():
-    """MJPEG 调试视频流 - 显示检测 ROI 和评分（懒加载：无人观看时不生成）"""
-    global debug_viewers
+    """MJPEG 调试流 - 四画面合一（懒加载：无人观看时不生成）"""
+    global debug_viewers, debug_mode
 
     def generate():
-        global debug_viewers
+        global debug_viewers, debug_mode
+        debug_mode = "combined"
+        debug_viewers += 1
+        try:
+            while True:
+                with rtsp_frame_lock:
+                    if rtsp_debug_frame is not None:
+                        frame = rtsp_debug_frame
+                    else:
+                        frame = generate_simulated_frame()
+                yield (b"--frame\r\n"
+                       b"Content-Type: image/jpeg\r\n\r\n" + frame + b"\r\n")
+                time.sleep(0.05)
+        except GeneratorExit:
+            pass
+        finally:
+            debug_viewers = max(0, debug_viewers - 1)
+
+    return Response(generate(), mimetype="multipart/x-mixed-replace; boundary=frame")
+
+
+@app.route("/api/camera/debug/panel/<name>")
+def camera_debug_panel(name):
+    """MJPEG 调试单面板流 - name: door/face/body/pose"""
+    global debug_viewers, debug_mode
+    if name not in ("door", "face", "body", "pose"):
+        name = "door"
+
+    def generate():
+        global debug_viewers, debug_mode
+        debug_mode = name
         debug_viewers += 1
         try:
             while True:
@@ -632,7 +663,7 @@ def camera_status():
             "rtsp_connected": rtsp_connected,
             "camera_ip": CAMERA_CONFIG["ip"],
             "camera_model": "DS-2CD1345V2-LA",
-            "rtsp_url": CAMERA_CONFIG["rtsp_sub"],
+            "rtsp_url": CAMERA_CONFIG["rtsp_main"],
             "visual_detection": {
                 "enabled": True,
                 "door_detected_open": door_state.get("visual_detected", False),
@@ -641,6 +672,30 @@ def camera_status():
         },
         "message": "success",
     })
+
+
+# ============================================================
+# 实时识别 API
+# ============================================================
+@app.route("/api/detection/live", methods=["GET"])
+def detection_live():
+    """获取实时识别数据（人脸+姿态+进出推测）"""
+    data = person_tracker.get_live_detection()
+    data["door"] = {
+        "visual_detected": door_state.get("visual_detected", False),
+        "visual_confidence": door_state.get("visual_confidence", 0),
+    }
+    return jsonify({"code": 0, "data": data, "message": "success"})
+
+
+@app.route("/api/detection/face.jpg", methods=["GET"])
+def detection_face_jpeg():
+    """获取最新检测到的人脸裁剪图"""
+    jpeg = person_tracker.get_live_face_jpeg()
+    if jpeg:
+        return send_file(io.BytesIO(jpeg), mimetype="image/jpeg")
+    return jsonify({"code": 1, "message": "暂无人脸"}), 404
+
 
 @app.route("/api/door/stats", methods=["GET"])
 def get_door_stats():
@@ -765,52 +820,6 @@ def update_person_api(person_id):
         return jsonify({"code": 1, "message": str(e)})
 
 
-# ============================================================
-# 设备端事件 API（DS-K1T341M ISAPI）
-# ============================================================
-@app.route("/api/device/events", methods=["GET"])
-def get_device_events():
-    """获取门禁设备事件列表"""
-    limit = request.args.get("limit", 50, type=int)
-    category = request.args.get("category", None, type=str)
-    try:
-        events = hik_event_reader.get_events(limit=limit, category=category)
-        return jsonify({"code": 0, "data": events, "message": "success"})
-    except Exception as e:
-        return jsonify({"code": 1, "message": str(e)})
-
-
-@app.route("/api/device/persons", methods=["GET"])
-def get_device_persons():
-    """获取设备端已注册人员"""
-    try:
-        persons = hik_event_reader.get_persons()
-        return jsonify({"code": 0, "data": persons, "message": "success"})
-    except Exception as e:
-        return jsonify({"code": 1, "message": str(e)})
-
-
-@app.route("/api/device/strangers", methods=["GET"])
-def get_device_strangers():
-    """获取设备端陌生人记录"""
-    limit = request.args.get("limit", 50, type=int)
-    try:
-        strangers = hik_event_reader.get_strangers(limit=limit)
-        return jsonify({"code": 0, "data": strangers, "message": "success"})
-    except Exception as e:
-        return jsonify({"code": 1, "message": str(e)})
-
-
-@app.route("/api/device/refresh", methods=["POST"])
-def refresh_device_data():
-    """手动刷新设备人员列表"""
-    try:
-        hik_event_reader.refresh_persons()
-        return jsonify({"code": 0, "message": "刷新成功"})
-    except Exception as e:
-        return jsonify({"code": 1, "message": str(e)})
-
-
 @app.route("/api/personnel/stats", methods=["GET"])
 def get_personnel_stats():
     """获取人员统计"""
@@ -850,6 +859,259 @@ def get_person_events_api():
     with person_events_lock:
         events = list(person_events)
     return jsonify({"code": 0, "data": events, "message": "success"})
+
+
+# ============================================================
+# 人脸管理 API
+# ============================================================
+
+@app.route("/api/faces", methods=["GET"])
+def get_faces():
+    """获取所有人员（含人脸注册状态）"""
+    try:
+        persons = person_db.get_persons_with_faces()
+        return jsonify({"code": 0, "data": persons, "message": "success"})
+    except Exception as e:
+        return jsonify({"code": 1, "message": str(e)})
+
+
+@app.route("/api/faces/register", methods=["POST"])
+def register_face():
+    """注册人脸：上传照片 → 检测人脸 → 提取特征 → 绑定人员"""
+    try:
+        person_id = request.form.get("person_id", type=int)
+        if not person_id:
+            return jsonify({"code": 1, "message": "缺少 person_id"})
+
+        # 从上传文件或 base64 获取图片
+        if "photo" in request.files:
+            file = request.files["photo"]
+            img_bytes = file.read()
+        elif request.is_json and request.get_json().get("image_base64"):
+            img_bytes = base64.b64decode(request.get_json()["image_base64"])
+        else:
+            return jsonify({"code": 1, "message": "缺少照片（photo 文件或 image_base64）"})
+
+        # 解码图片
+        nparr = np.frombuffer(img_bytes, np.uint8)
+        img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+        if img is None:
+            return jsonify({"code": 1, "message": "图片解码失败"})
+
+        # 先保存照片（不依赖 InsightFace）
+        _, jpeg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 85])
+        photo_path = person_db.save_face_photo(person_id, jpeg.tobytes())
+        person_db.update_face_embedding(person_id, None, photo_path)
+
+        # 尝试提取人脸特征（InsightFace 可能未就绪）
+        if face_recognizer.ready:
+            success, msg = face_recognizer.register_face(person_id, img)
+            if success:
+                return jsonify({"code": 0, "message": msg})
+            else:
+                return jsonify({"code": 0, "message": f"照片已保存，但{msg}"})
+        else:
+            return jsonify({"code": 0, "message": "照片已保存，人脸特征待模型就绪后提取"})
+    except Exception as e:
+        return jsonify({"code": 1, "message": str(e)})
+
+
+@app.route("/api/faces/capture/<int:person_id>", methods=["POST"])
+def capture_face(person_id):
+    """从当前摄像头画面捕获人脸并注册"""
+    try:
+        with rtsp_frame_lock:
+            if rtsp_frame is None:
+                return jsonify({"code": 1, "message": "摄像头无画面"})
+            frame_bytes = rtsp_frame
+
+        nparr = np.frombuffer(frame_bytes, np.uint8)
+        img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+        if img is None:
+            return jsonify({"code": 1, "message": "帧解码失败"})
+
+        success, msg = face_recognizer.register_face(person_id, img)
+        if success:
+            return jsonify({"code": 0, "message": msg})
+        else:
+            return jsonify({"code": 1, "message": msg})
+    except Exception as e:
+        return jsonify({"code": 1, "message": str(e)})
+
+
+@app.route("/api/faces/<int:person_id>", methods=["DELETE"])
+def delete_face(person_id):
+    """删除人员的人脸特征"""
+    try:
+        person_db.update_face_embedding(person_id, None, None)
+        return jsonify({"code": 0, "message": "人脸特征已删除"})
+    except Exception as e:
+        return jsonify({"code": 1, "message": str(e)})
+
+
+@app.route("/api/faces/photo/<int:person_id>", methods=["GET"])
+def get_face_photo(person_id):
+    """获取人员人脸照片"""
+    try:
+        person = person_db.get_person_by_id(person_id)
+        if not person or not person.get("face_photo_path"):
+            return jsonify({"code": 1, "message": "无人脸照片"}), 404
+        photo_path = os.path.join(os.path.dirname(__file__), person["face_photo_path"])
+        if os.path.exists(photo_path):
+            return send_file(photo_path, mimetype="image/jpeg")
+        return jsonify({"code": 1, "message": "照片文件不存在"}), 404
+    except Exception as e:
+        return jsonify({"code": 1, "message": str(e)}), 500
+
+
+@app.route("/api/faces/re-extract", methods=["POST"])
+def re_extract_embeddings():
+    """为所有有照片但无特征的人员重新提取人脸特征"""
+    try:
+        persons = person_db.get_persons_with_faces()
+        updated = 0
+        failed = 0
+        for p in persons:
+            if p["has_face"] and not p.get("has_embedding") and p.get("face_photo_path"):
+                photo_path = os.path.join(os.path.dirname(__file__), p["face_photo_path"])
+                if not os.path.exists(photo_path):
+                    failed += 1
+                    continue
+                img = cv2.imread(photo_path)
+                if img is None:
+                    failed += 1
+                    continue
+                success, msg = face_recognizer.register_face(p["id"], img)
+                if success:
+                    updated += 1
+                    print(f"[FaceRec] 补提特征: {p['name']} (id={p['id']})")
+                else:
+                    failed += 1
+        return jsonify({
+            "code": 0,
+            "message": f"特征提取完成：成功 {updated} 人，失败 {failed} 人",
+            "data": {"updated": updated, "failed": failed},
+        })
+    except Exception as e:
+        return jsonify({"code": 1, "message": str(e)})
+
+
+# ============================================================
+# 门禁取流 API（DS-K1T341M）
+# ============================================================
+
+@app.route("/api/door-capture/stream")
+def door_capture_stream():
+    """MJPEG 门禁设备视频流"""
+    def generate():
+        while True:
+            frame = door_capture.get_frame()
+            if frame:
+                yield (b"--frame\r\n"
+                       b"Content-Type: image/jpeg\r\n\r\n" + frame + b"\r\n")
+            else:
+                yield (b"--frame\r\n"
+                       b"Content-Type: image/jpeg\r\n\r\n"
+                       + generate_simulated_frame() + b"\r\n")
+            time.sleep(0.1)
+    return Response(generate(), mimetype="multipart/x-mixed-replace; boundary=frame")
+
+
+@app.route("/api/door-capture/status", methods=["GET"])
+def door_capture_status():
+    """门禁取流状态"""
+    return jsonify({
+        "code": 0,
+        "data": {
+            "connected": door_capture.connected,
+            "device_ip": DOOR_DEVICE_CONFIG["ip"],
+            "device_model": DOOR_DEVICE_CONFIG["model"],
+            "auto_capture": door_capture._auto_capture,
+        },
+        "message": "success",
+    })
+
+
+@app.route("/api/door-capture/candidates", methods=["GET"])
+def door_capture_candidates():
+    """获取抓拍候选人列表"""
+    return jsonify({"code": 0, "data": door_capture.get_candidates(), "message": "success"})
+
+
+@app.route("/api/door-capture/enroll", methods=["POST"])
+def door_capture_enroll():
+    """将候选人注册为已知人员"""
+    try:
+        data = request.get_json() or {}
+        cid = data.get("candidate_id")
+        name = data.get("name", "").strip()
+        department = data.get("department", "")
+        if not cid or not name:
+            return jsonify({"code": 1, "message": "缺少 candidate_id 或 name"})
+        ok, msg = door_capture.enroll_candidate(cid, name, department)
+        return jsonify({"code": 0 if ok else 1, "message": msg})
+    except Exception as e:
+        return jsonify({"code": 1, "message": str(e)})
+
+
+@app.route("/api/door-capture/candidates/<int:cid>", methods=["DELETE"])
+def door_capture_delete_candidate(cid):
+    """删除候选人"""
+    door_capture.delete_candidate(cid)
+    return jsonify({"code": 0, "message": "已删除"})
+
+
+@app.route("/api/door-capture/photo/<path:filename>", methods=["GET"])
+def door_capture_photo(filename):
+    """获取抓拍照片"""
+    filepath = os.path.join(os.path.dirname(__file__), "data", "captures", filename)
+    if os.path.exists(filepath):
+        return send_file(filepath, mimetype="image/jpeg")
+    return jsonify({"code": 1, "message": "照片不存在"}), 404
+
+
+@app.route("/api/door-capture/pull-persons", methods=["POST"])
+def door_capture_pull_persons():
+    """从门禁设备拉取已注册人员"""
+    try:
+        persons = door_capture.pull_device_persons()
+        return jsonify({"code": 0, "data": persons, "message": f"拉取到 {len(persons)} 名人员"})
+    except Exception as e:
+        return jsonify({"code": 1, "message": str(e)})
+
+
+@app.route("/api/door-capture/sync-to-facedb", methods=["POST"])
+def door_capture_sync_to_facedb():
+    """将设备人员同步到人脸库（创建 known_persons 记录）"""
+    try:
+        data = request.get_json() or {}
+        persons = data.get("persons", [])
+        if not persons:
+            return jsonify({"code": 1, "message": "无人员数据"})
+        created = 0
+        skipped = 0
+        existing = {p["name"] for p in person_db.get_all_known_persons()}
+        for p in persons:
+            name = p.get("name", "").strip()
+            if not name:
+                continue
+            if name in existing:
+                skipped += 1
+                continue
+            person_db.add_known_person(
+                name=name,
+                department=p.get("employee_no", ""),
+                phone="",
+            )
+            existing.add(name)
+            created += 1
+        return jsonify({
+            "code": 0,
+            "message": f"同步完成：新增 {created} 人，跳过 {skipped} 人（已存在）",
+            "data": {"created": created, "skipped": skipped},
+        })
+    except Exception as e:
+        return jsonify({"code": 1, "message": str(e)})
 
 
 @app.route("/api/door/detector/reset", methods=["POST"])
@@ -1033,7 +1295,7 @@ if __name__ == "__main__":
     print(f"  REST API:    http://localhost:5000")
     print(f"  监控画面:    http://localhost:5000/api/camera/live")
     print(f"  MJPEG 流:    http://localhost:5000/api/camera/stream")
-    print(f"  摄像头 RTSP: {CAMERA_CONFIG['rtsp_sub']}")
+    print(f"  摄像头 RTSP: {CAMERA_CONFIG['rtsp_main']}")
     print(f"  门禁设备:    {DOOR_DEVICE_CONFIG['model']} @ {DOOR_DEVICE_CONFIG['ip']}")
     print("=" * 60)
 
@@ -1052,8 +1314,8 @@ if __name__ == "__main__":
     # 启动 RTSP 视频捕获线程
     start_rtsp_capture()
 
-    # 启动设备事件轮询
-    hik_event_reader.start()
+    # 启动门禁设备取流（DS-K1T341M）
+    door_capture.start()
 
     # 启动 MQTT 客户端
     start_mqtt()

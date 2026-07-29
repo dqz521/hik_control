@@ -1,7 +1,6 @@
 import { Component, OnDestroy, OnInit, AfterViewInit } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
-import { DoorService, DoorStatus, DoorStats, DoorOpenRecord } from '../../services/door.service';
-import { PersonService } from '../../services/person.service';
+import { DoorService, DoorStatus, DoorStats, DoorOpenRecord, LiveDetection } from '../../services/door.service';
 import { Subscription } from 'rxjs';
 import { Socket } from 'socket.io-client';
 
@@ -26,10 +25,9 @@ export class DoorControlComponent implements OnInit, OnDestroy, AfterViewInit {
   cameraStreamUrl = '/api/camera/stream';
   cameraDebugUrl = '/api/camera/debug/stream';
   streamMode: 'mjpeg' | 'snapshot' = 'mjpeg';
-  showDebugView = false;
-
-  // 海康门禁设备状态
-  hikDeviceConnected = false;
+  showDebug = false;
+  // debug 视图: combined=四画面, door/face/body/pose=单面板放大
+  debugView: 'combined' | 'door' | 'face' | 'body' | 'pose' = 'combined';
 
   // 视觉检测状态
   visualDetected = false;
@@ -45,12 +43,6 @@ export class DoorControlComponent implements OnInit, OnDestroy, AfterViewInit {
   };
   scoreKeys: string[] = ['seam', 'panel', 'motion', 'diff', 'variance', 'edge', 'night'];
 
-  // 人员进出日志（来自门禁设备）
-  accessLogs: Array<{ name: string; event_desc: string; time: string; category: string }> = [];
-
-  // 人员统计
-  personnelStats: any = null;
-
   // 统计数据
   doorStats: DoorStats | null = null;
   todayOpens: number = 0;
@@ -61,18 +53,24 @@ export class DoorControlComponent implements OnInit, OnDestroy, AfterViewInit {
   selectedSnapshot: { id: number; url: string } | null = null;
   totalOpens: number = 0;
 
-  constructor(private doorService: DoorService, private personService: PersonService, private http: HttpClient) {}
+  // 实时识别
+  liveDetection: LiveDetection | null = null;
+  liveFaceUrl: string = '';
+  lastFaceSeen: string | null = null;
+
+  constructor(private doorService: DoorService, private http: HttpClient) {}
 
   ngOnInit(): void {
     this.refreshCamera();
     this.checkCameraStatus();
     setInterval(() => this.checkCameraStatus(), 30000);
     this.loadDoorStatus();
+    // 每秒轮询门状态，使门状态卡动画与 GlassDoorDetector 实时同步
+    setInterval(() => this.pollScores(), 1000);
     this.loadStats();
     this.loadRecentOpens();
-    this.loadPersonnelStats();
-    this.loadPersonnelLogs();
-    setInterval(() => { this.loadPersonnelStats(); this.loadPersonnelLogs(); }, 5000);
+    this.loadLiveDetection();
+    setInterval(() => this.loadLiveDetection(), 2000);
 
     // WebSocket
     this.socketConnection = this.doorService.connectSocket();
@@ -126,22 +124,32 @@ export class DoorControlComponent implements OnInit, OnDestroy, AfterViewInit {
     });
   }
 
-  /** 加载人员统计 */
-  loadPersonnelStats(): void {
-    this.personService.getStats().subscribe({
-      next: (res: any) => {
-        if (res.code === 0) this.personnelStats = res.data;
+  /** 加载实时识别数据 */
+  loadLiveDetection(): void {
+    this.doorService.getLiveDetection().subscribe({
+      next: (res) => {
+        if (res.code === 0) {
+          this.liveDetection = res.data;
+          // 仅在识别到新人时刷新人脸图（face_last_seen 变化），避免重复加载同一张
+          if (res.data.has_face && res.data.face_last_seen && res.data.face_last_seen !== this.lastFaceSeen) {
+            this.liveFaceUrl = this.doorService.getLiveFaceUrl();
+            this.lastFaceSeen = res.data.face_last_seen;
+          }
+        }
       }
     });
   }
 
-  /** 加载人员进出日志（门禁设备事件） */
-  loadPersonnelLogs(): void {
-    this.http.get<any>('/api/device/events?limit=10&category=pass').subscribe({
-      next: (res) => {
-        if (res.code === 0) this.accessLogs = res.data || [];
-      }
-    });
+  /** 进出推测文字 */
+  get directionLabel(): string {
+    const d = this.liveDetection;
+    if (!d) return '--';
+    if (d.direction === 'enter') return '进入 ↑';
+    if (d.direction === 'exit') return '离开 ↓';
+    if (d.zone === 'outside') return '门外';
+    if (d.zone === 'inside') return '门内';
+    if (d.zone === 'middle') return '穿越中';
+    return '--';
   }
 
   /** 查看开门截图 */
@@ -212,7 +220,6 @@ export class DoorControlComponent implements OnInit, OnDestroy, AfterViewInit {
       next: (res) => {
         if (res.code === 0) {
           this.rtspConnected = res.data.rtsp_connected;
-          // 视觉检测状态
           if (res.data.visual_detection) {
             this.visualDetected = res.data.visual_detection.door_detected_open;
             this.visualConfidence = res.data.visual_detection.confidence;
@@ -223,23 +230,22 @@ export class DoorControlComponent implements OnInit, OnDestroy, AfterViewInit {
         this.rtspConnected = false;
       }
     });
-
-    // 同时检查海康门禁设备连接状态
-    this.http.get<any>('/api/health').subscribe({
-      next: (res) => {
-        if (res.door_device) {
-          this.hikDeviceConnected = res.door_device.connected;
-        }
-      },
-      error: () => {
-        this.hikDeviceConnected = false;
-      }
-    });
   }
 
   /** 切换调试画面 */
-  toggleDebugView(): void {
-    this.showDebugView = !this.showDebugView;
+  toggleDebug(): void {
+    this.showDebug = !this.showDebug;
+    if (this.showDebug) this.debugView = 'combined';
+  }
+
+  /** 打开单个调试面板（放大） */
+  openPanel(panel: 'door' | 'face' | 'body' | 'pose'): void {
+    this.debugView = panel;
+  }
+
+  /** 返回四画面 */
+  backToCombined(): void {
+    this.debugView = 'combined';
   }
 
   /** 重置视觉检测校准 */
@@ -254,7 +260,9 @@ export class DoorControlComponent implements OnInit, OnDestroy, AfterViewInit {
   /** 获取当前播放的流 URL */
   get currentStreamUrl(): string {
     if (this.streamMode === 'snapshot') return this.cameraUrl;
-    return this.showDebugView ? this.cameraDebugUrl : this.cameraStreamUrl;
+    if (!this.showDebug) return this.cameraStreamUrl;
+    if (this.debugView === 'combined') return this.cameraDebugUrl;
+    return `/api/camera/debug/panel/${this.debugView}`;
   }
 
   /** 每秒轮询最新评分 */

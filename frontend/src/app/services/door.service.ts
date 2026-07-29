@@ -46,6 +46,26 @@ export interface DoorOpenRecord {
   snapshot_path: string | null;
 }
 
+export interface LiveDetection {
+  name: string | null;
+  person_id: number | null;
+  similarity: number | null;
+  det_score: number;
+  has_face: boolean;
+  face_live: boolean;
+  face_last_seen: string | null;
+  pose_kp_count: number;
+  pose_desc: string;
+  direction: string | null;
+  zone: string | null;
+  track_id: number | null;
+  timestamp: string | null;
+  door: {
+    visual_detected: boolean;
+    visual_confidence: number;
+  };
+}
+
 @Injectable({ providedIn: 'root' })
 export class DoorService {
   private socket: Socket;
@@ -96,6 +116,16 @@ export class DoorService {
   /** 获取监控画面URL（带随机参数防缓存） */
   getCameraUrl(): string {
     return `/api/camera/live?t=${Date.now()}`;
+  }
+
+  /** 获取实时识别数据 */
+  getLiveDetection(): Observable<ApiResponse<LiveDetection>> {
+    return this.http.get<ApiResponse<LiveDetection>>('/api/detection/live');
+  }
+
+  /** 获取实时人脸照片URL */
+  getLiveFaceUrl(): string {
+    return `/api/detection/face.jpg?t=${Date.now()}`;
   }
 
   /** 连接WebSocket */

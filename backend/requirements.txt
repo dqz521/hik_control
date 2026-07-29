@@ -5,3 +5,19 @@ eventlet==0.33.3
 Pillow==10.2.0
 opencv-contrib-python==4.9.0.80
 numpy==1.26.4
+requests==2.31.0
+paho-mqtt==1.6.1
+# YOLO 人体检测 + YOLO11-pose 骨骼（GPU: torch cu13 自带 CUDA 库）
+ultralytics>=8.1.0
+# InsightFace 人脸识别
+insightface>=0.7.3
+# GPU 推理：onnxruntime-gpu 1.23 需 CUDA 12 库（与 torch cu13 共存）
+onnxruntime-gpu==1.23.2
+# onnxruntime-gpu 的 CUDA 12 运行时库（需配合 start.sh 的 LD_LIBRARY_PATH）
+nvidia-cublas-cu12
+nvidia-cudnn-cu12
+nvidia-cuda-runtime-cu12
+nvidia-cufft-cu12
+nvidia-curand-cu12
+nvidia-cusparse-cu12
+nvidia-nvjitlink-cu12

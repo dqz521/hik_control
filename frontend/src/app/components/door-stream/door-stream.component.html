@@ -1,0 +1,132 @@
+<div class="door-stream-page">
+  <div class="stream-layout">
+    <!-- 左：门禁设备实时流 -->
+    <div class="tech-card stream-panel">
+      <div class="panel-header">
+        <div class="panel-title">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#00ccff" stroke-width="2">
+            <polygon points="23,7 16,12 23,17"/>
+            <rect x="1" y="5" width="15" height="14" rx="2" fill="none" stroke="#00ccff"/>
+          </svg>
+          <span>门禁设备取流</span>
+          <span class="live-badge" *ngIf="deviceConnected">● LIVE</span>
+        </div>
+        <div class="device-info">
+          <span>{{ deviceModel }} | {{ deviceIp }}</span>
+          <span class="conn-status" [class.on]="deviceConnected">
+            {{ deviceConnected ? '● 已连接' : '○ 未连接' }}
+          </span>
+        </div>
+      </div>
+      <div class="stream-viewport">
+        <img [src]="streamUrl" alt="门禁设备画面" class="stream-feed" />
+        <div class="scan-line"></div>
+        <div class="stream-label">
+          <span>自动抓拍: {{ autoCapture ? 'ON' : 'OFF' }}</span>
+          <span>每 5s 检测人脸</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- 右：操作区 -->
+    <div class="side-panel">
+      <!-- 设备人员拉取 -->
+      <div class="tech-card pull-panel">
+        <div class="panel-header">
+          <div class="panel-title">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#00ccff" stroke-width="2">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+              <polyline points="7 10 12 15 17 10"/>
+              <line x1="12" y1="15" x2="12" y2="3"/>
+            </svg>
+            <span>设备人员</span>
+          </div>
+          <button class="tech-btn btn-pull" (click)="pullPersons()" [disabled]="pulling">
+            {{ pulling ? '拉取中...' : '拉取人员' }}
+          </button>
+          <button class="tech-btn btn-sync" (click)="syncToFacedb()" [disabled]="loading || devicePersons.length === 0"
+                  title="将拉取的人员同步到人脸管理库">
+            {{ loading ? '同步中...' : '→ 同步到人脸库' }}
+          </button>
+        </div>
+        <div class="device-persons" *ngIf="devicePersons.length > 0">
+          <div class="dp-item" *ngFor="let p of devicePersons">
+            <span class="dp-name">{{ p.name }}</span>
+            <span class="dp-no">{{ p.employee_no }}</span>
+            <span class="dp-badge" [class.ok]="p.face_count > 0">
+              人脸:{{ p.face_count }} 卡:{{ p.card_count }}
+            </span>
+          </div>
+        </div>
+        <div class="dp-empty" *ngIf="devicePersons.length === 0">
+          点击"拉取人员"从 DS-K1T341M 同步
+        </div>
+      </div>
+
+      <!-- 抓拍候选人 -->
+      <div class="tech-card candidates-panel">
+        <div class="panel-header">
+          <div class="panel-title">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#00ccff" stroke-width="2">
+              <circle cx="12" cy="8" r="5"/>
+              <path d="M20 21a8 8 0 0 0-16 0"/>
+            </svg>
+            <span>抓拍候选人</span>
+            <span class="count-badge">{{ candidates.length }}</span>
+          </div>
+        </div>
+        <div class="candidate-grid">
+          <div class="candidate-card" *ngFor="let c of candidates">
+            <img [src]="getPhotoUrl(c)" alt="抓拍照片" class="candidate-photo" />
+            <div class="candidate-info">
+              <span class="candidate-time">{{ c.time }}</span>
+              <span class="candidate-score">score: {{ c.det_score }}</span>
+              <span class="candidate-enrolled" *ngIf="c.enrolled">✓ {{ c.enrolled_as }}</span>
+            </div>
+            <div class="candidate-actions" *ngIf="!c.enrolled">
+              <button class="tech-btn btn-sm btn-enroll" (click)="openEnroll(c)">注册</button>
+              <button class="tech-btn btn-sm btn-del" (click)="deleteCandidate(c)">✕</button>
+            </div>
+          </div>
+          <div class="candidate-empty" *ngIf="candidates.length === 0">
+            等待门禁设备前出现人脸...
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 注册弹窗 -->
+  <div class="enroll-modal" *ngIf="enrollTarget" (click)="closeEnroll()">
+    <div class="enroll-content" (click)="$event.stopPropagation()">
+      <div class="enroll-header">
+        <span>注册人脸 #{{ enrollTarget.id }}</span>
+        <button class="enroll-close" (click)="closeEnroll()">✕</button>
+      </div>
+      <div class="enroll-body">
+        <img [src]="getPhotoUrl(enrollTarget)" alt="抓拍照片" class="enroll-photo" />
+        <div class="enroll-form">
+          <label>选择人员（未注册人脸）</label>
+          <select [(ngModel)]="enrollNameSelect" (ngModelChange)="onSelectPerson()" class="form-input form-select">
+            <option value="">— 手动输入姓名 —</option>
+            <option *ngFor="let p of unregisteredPersons" [value]="p.name">
+              {{ p.name }}{{ p.department ? ' · ' + p.department : '' }}
+            </option>
+          </select>
+          <label>姓名 *</label>
+          <input [(ngModel)]="enrollName" placeholder="输入或从上方选择" class="form-input" />
+          <label>部门</label>
+          <input [(ngModel)]="enrollDept" placeholder="可选" class="form-input" />
+          <button class="tech-btn btn-confirm" (click)="doEnroll()" [disabled]="loading || !enrollName.trim()">
+            确认注册
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div class="toast" *ngIf="toast" [class.ok]="toast.type === 'ok'" [class.err]="toast.type === 'err'">
+    {{ toast.msg }}
+  </div>
+</div>

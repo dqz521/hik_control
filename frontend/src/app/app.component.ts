@@ -33,14 +33,19 @@ import { filter } from 'rxjs/operators';
             </svg>
             监控面板
           </a>
-          <a class="nav-link" routerLink="/personnel" routerLinkActive="active">
+          <a class="nav-link" routerLink="/door-stream" routerLinkActive="active">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/>
-              <circle cx="9" cy="7" r="4"/>
-              <path d="M23 21v-2a4 4 0 0 0-3-3.87"/>
-              <path d="M16 3.13a4 4 0 0 1 0 7.75"/>
+              <polygon points="23,7 16,12 23,17"/>
+              <rect x="1" y="5" width="15" height="14" rx="2"/>
             </svg>
-            门禁识别管理
+            门禁取流
+          </a>
+          <a class="nav-link" routerLink="/faces" routerLinkActive="active">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="12" cy="8" r="5"/>
+              <path d="M20 21a8 8 0 0 0-16 0"/>
+            </svg>
+            人脸管理
           </a>
         </nav>
         <div class="header-right">
@@ -62,7 +67,7 @@ import { filter } from 'rxjs/operators';
         <div class="footer-left">
           <span>© 2024 HIKVISION</span>
           <span class="sep">|</span>
-          <span>DS-K1T341AM</span>
+          <span>DS-2CD1345V2-LA</span>
         </div>
         <div class="footer-right">
           <span>NETWORK: <span class="online-text">CONNECTED</span></span>

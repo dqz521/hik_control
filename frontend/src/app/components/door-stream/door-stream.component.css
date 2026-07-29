@@ -1,0 +1,329 @@
+.door-stream-page {
+  height: 100%;
+}
+
+.stream-layout {
+  display: grid;
+  grid-template-columns: 1.2fr 0.8fr;
+  gap: 20px;
+  height: 100%;
+  max-height: calc(100vh - 130px);
+}
+
+/* 视频流面板 */
+.stream-panel {
+  display: flex;
+  flex-direction: column;
+}
+
+.stream-viewport {
+  flex: 1;
+  position: relative;
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  overflow: hidden;
+  background: #000;
+  min-height: 400px;
+}
+
+.stream-feed {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.scan-line {
+  position: absolute;
+  top: 0; left: 0;
+  width: 100%; height: 2px;
+  background: linear-gradient(90deg, transparent, rgba(0,200,255,0.6), transparent);
+  animation: scan-down 3s linear infinite;
+  pointer-events: none;
+}
+
+@keyframes scan-down {
+  0% { top: 0; }
+  100% { top: 100%; }
+}
+
+.stream-label {
+  position: absolute;
+  bottom: 10px; left: 10px;
+  display: flex; gap: 16px;
+  font-size: 11px;
+  color: rgba(255,255,255,0.5);
+  font-family: 'Orbitron', monospace;
+}
+
+.device-info {
+  display: flex; align-items: center; gap: 12px;
+  font-size: 12px; color: var(--text-secondary);
+}
+
+.conn-status { font-size: 11px; color: var(--warning-orange); }
+.conn-status.on { color: var(--success-green); }
+
+.live-badge {
+  color: var(--danger-red);
+  font-family: 'Orbitron', monospace;
+  font-size: 11px;
+  letter-spacing: 2px;
+  animation: live-pulse 1.5s ease-in-out infinite;
+}
+
+@keyframes live-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.3; }
+}
+
+/* 右侧面板 */
+.side-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  overflow-y: auto;
+}
+
+.panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+
+.panel-title {
+  display: flex; align-items: center; gap: 8px;
+  font-family: 'Orbitron', 'Microsoft YaHei', sans-serif;
+  font-size: 14px; font-weight: 700;
+  letter-spacing: 2px; color: var(--text-accent);
+}
+
+.count-badge {
+  font-family: 'Orbitron', monospace;
+  font-size: 10px; color: var(--accent-cyan);
+  background: rgba(0,204,255,0.1);
+  padding: 2px 8px; border-radius: 10px;
+}
+
+.btn-pull {
+  padding: 6px 14px; font-size: 12px;
+  background: rgba(0,204,255,0.08);
+  border-color: rgba(0,204,255,0.2);
+  color: var(--accent-cyan);
+}
+
+.btn-sync {
+  padding: 6px 14px; font-size: 12px;
+  background: rgba(0,230,118,0.08);
+  border-color: rgba(0,230,118,0.2);
+  color: var(--success-green);
+}
+
+/* 设备人员列表 */
+.device-persons {
+  max-height: 200px;
+  overflow-y: auto;
+}
+
+.dp-item {
+  display: flex; align-items: center; gap: 10px;
+  padding: 6px 12px;
+  border-bottom: 1px solid rgba(255,255,255,0.03);
+  font-size: 12px;
+}
+
+.dp-name { color: var(--text-primary); font-weight: 500; min-width: 60px; }
+.dp-no { color: var(--text-secondary); font-family: monospace; font-size: 11px; }
+.dp-badge {
+  margin-left: auto;
+  font-size: 10px; color: #667788;
+  padding: 1px 6px; border-radius: 3px;
+  background: rgba(255,255,255,0.03);
+}
+.dp-badge.ok { color: var(--success-green); background: rgba(0,230,118,0.08); }
+
+.dp-empty {
+  text-align: center; padding: 20px;
+  color: var(--text-secondary); font-size: 12px;
+}
+
+/* 候选人网格 */
+.candidates-panel {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.candidate-grid {
+  flex: 1;
+  overflow-y: auto;
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 8px;
+  padding: 4px 0;
+}
+
+.candidate-card {
+  background: rgba(0,136,255,0.04);
+  border: 1px solid rgba(0,200,255,0.1);
+  border-radius: 6px;
+  overflow: hidden;
+  transition: border-color 0.3s;
+}
+
+.candidate-card:hover {
+  border-color: rgba(0,204,255,0.3);
+}
+
+.candidate-photo {
+  width: 100%;
+  height: 70px;
+  object-fit: cover;
+  display: block;
+}
+
+.candidate-info {
+  padding: 4px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.candidate-time {
+  font-size: 10px;
+  color: var(--accent-cyan);
+  font-family: monospace;
+}
+
+.candidate-score {
+  font-size: 10px;
+  color: var(--text-secondary);
+}
+
+.candidate-enrolled {
+  font-size: 10px;
+  color: var(--success-green);
+}
+
+.candidate-actions {
+  display: flex;
+  gap: 3px;
+  padding: 3px 6px 6px;
+}
+
+.candidate-actions .btn-sm { flex: 1; text-align: center; }
+
+.btn-sm { padding: 3px 6px; font-size: 10px; border-radius: 3px; }
+
+.btn-enroll {
+  background: rgba(0,230,118,0.08);
+  border-color: rgba(0,230,118,0.2);
+  color: var(--success-green);
+}
+
+.btn-del {
+  background: rgba(255,60,60,0.06);
+  border-color: rgba(255,60,60,0.15);
+  color: #ff6655;
+}
+
+.candidate-empty {
+  grid-column: 1 / -1;
+  text-align: center;
+  padding: 30px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+/* 注册弹窗 */
+.enroll-modal {
+  position: fixed; inset: 0; z-index: 1000;
+  background: rgba(0,0,0,0.85);
+  display: flex; align-items: center; justify-content: center;
+}
+
+.enroll-content {
+  background: var(--bg-panel, #0a0e1a);
+  border: 1px solid var(--accent-cyan);
+  border-radius: 8px;
+  box-shadow: 0 0 40px rgba(0,204,255,0.2);
+  width: 400px;
+}
+
+.enroll-header {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 12px 16px;
+  border-bottom: 1px solid rgba(0,136,255,0.15);
+  font-family: 'Orbitron', monospace;
+  font-size: 13px; color: var(--text-accent);
+}
+
+.enroll-close {
+  background: none; border: 1px solid var(--border-color);
+  border-radius: 4px; color: var(--text-secondary);
+  cursor: pointer; font-size: 14px; padding: 2px 8px;
+}
+
+.enroll-body {
+  display: flex; gap: 16px; padding: 16px;
+}
+
+.enroll-photo {
+  width: 120px; height: 120px;
+  object-fit: cover; border-radius: 6px;
+  border: 1px solid var(--border-color);
+}
+
+.enroll-form {
+  flex: 1;
+  display: flex; flex-direction: column; gap: 8px;
+}
+
+.enroll-form label {
+  font-size: 11px; color: var(--text-secondary);
+}
+
+.form-input {
+  background: rgba(0,136,255,0.06);
+  border: 1px solid var(--border-color);
+  border-radius: 4px; color: var(--text-primary);
+  padding: 8px 12px; font-size: 13px; outline: none;
+}
+
+.form-input:focus { border-color: var(--accent-cyan); }
+
+.btn-confirm {
+  margin-top: 8px;
+  background: rgba(0,230,118,0.1);
+  border-color: rgba(0,230,118,0.3);
+  color: var(--success-green);
+}
+
+/* Toast */
+.toast {
+  position: fixed; bottom: 30px; left: 50%;
+  transform: translateX(-50%);
+  padding: 10px 24px; border-radius: 6px;
+  font-size: 13px; z-index: 1001;
+}
+
+.toast.ok {
+  background: rgba(0,230,118,0.15);
+  border: 1px solid rgba(0,230,118,0.3);
+  color: var(--success-green);
+}
+
+.toast.err {
+  background: rgba(255,60,60,0.15);
+  border: 1px solid rgba(255,60,60,0.3);
+  color: #ff6655;
+}
+
+@media (max-width: 900px) {
+  .stream-layout { grid-template-columns: 1fr; }
+}
+
+.form-select { cursor: pointer; appearance: auto; }
+.form-select option { background: #0a0e1a; color: var(--text-primary); }

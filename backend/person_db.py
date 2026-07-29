@@ -340,3 +340,55 @@ def get_person_today_stats(person_id):
             'is_inside': is_inside,
             'last_record': dict(last_record) if last_record else None
         }
+
+
+# ============================================================
+# 人脸特征管理
+# ============================================================
+
+def update_face_embedding(person_id, embedding_bytes, face_photo_path=None):
+    """更新人员的人脸特征向量"""
+    with get_person_conn() as conn:
+        conn.execute(
+            '''UPDATE known_persons
+               SET face_embedding=?, face_photo_path=COALESCE(?, face_photo_path),
+                   updated_at=datetime("now","localtime")
+               WHERE id=?''',
+            (embedding_bytes, face_photo_path, person_id)
+        )
+        conn.commit()
+        print(f"[PersonDB] 已更新人员 #{person_id} 的人脸特征")
+
+
+def get_all_face_embeddings():
+    """获取所有已注册人脸特征（用于匹配库）"""
+    with get_person_conn() as conn:
+        rows = conn.execute(
+            'SELECT id, name, face_embedding FROM known_persons '
+            'WHERE is_active=1 AND face_embedding IS NOT NULL'
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def save_face_photo(person_id, jpeg_bytes):
+    """保存人脸照片到磁盘，返回相对路径"""
+    os.makedirs(FACE_DATA_DIR, exist_ok=True)
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    filename = f"person_{person_id}_{ts}.jpg"
+    filepath = os.path.join(FACE_DATA_DIR, filename)
+    with open(filepath, "wb") as f:
+        f.write(jpeg_bytes)
+    return f"data/faces/{filename}"
+
+
+def get_persons_with_faces():
+    """获取所有人员（含人脸注册状态）"""
+    with get_person_conn() as conn:
+        rows = conn.execute(
+            '''SELECT id, name, department, phone, face_photo_path, is_active,
+                      created_at, updated_at,
+                      CASE WHEN face_photo_path IS NOT NULL THEN 1 ELSE 0 END as has_face,
+                      CASE WHEN face_embedding IS NOT NULL THEN 1 ELSE 0 END as has_embedding
+               FROM known_persons ORDER BY name'''
+        ).fetchall()
+        return [dict(r) for r in rows]
