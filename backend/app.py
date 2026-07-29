@@ -257,7 +257,7 @@ def rtsp_capture_loop():
     global rtsp_frame, rtsp_debug_frame
     global rtsp_connected, rtsp_cap, detect_frame_counter
 
-    rtsp_url = CAMERA_CONFIG["rtsp_main"]  # 主码流，高码率推理
+    rtsp_url = CAMERA_CONFIG["rtsp_main"]  # 主码流 H.264 1440p
 
     # 缓存上次门检测结果（降频复用）
     last_scores = door_state["scores"]
@@ -288,11 +288,11 @@ def rtsp_capture_loop():
 
                 detect_frame_counter += 1
 
-                # ---- 跳帧：每3帧只处理1帧，其余复用上次编码结果 ----
-                if detect_frame_counter % 3 != 0:
+                # ---- 跳帧：每2帧处理1帧（12.5fps，平衡处理质量与CPU） ----
+                if detect_frame_counter % 2 != 0:
                     continue
 
-                # ---- 视觉门状态检测（每3帧一次，与跳帧同步） ----
+                # ---- 视觉门状态检测 ----
                 is_open_visual, confidence, _, scores = door_detector.detect(frame)
                 last_is_open = bool(is_open_visual)
                 last_confidence = round(float(confidence), 2)
@@ -335,7 +335,7 @@ def rtsp_capture_loop():
                 frame = overlay_hud(frame)
 
                 # ---- 编码主帧 ----
-                _, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+                _, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 70])
 
                 # ---- 调试帧：仅有人观看时生成（懒加载，按 debug_mode） ----
                 if debug_viewers > 0:

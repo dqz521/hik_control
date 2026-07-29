@@ -91,7 +91,7 @@ class PersonTracker:
 
         # 检测频率
         self.frame_count = 0
-        self.detect_interval = 3
+        self.detect_interval = 1  # 全帧率（GPU 负载 11%，有余量）
 
         # 事件
         self.recent_events = deque(maxlen=50)

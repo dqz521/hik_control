@@ -141,13 +141,13 @@ hik_control/
 ## 🧠 视频处理流水线
 
 ```
-RTSP H.264 主码流 (Channels/101, 高分辨率)
+RTSP H.264 主码流 (Channels/101, 2560×1440 25fps)
   │
-  │  cap.read() ← 每帧解码（不可跳过，主码流软解 ~2-3核）
+  │  cap.read() ← 每帧解码（H.264 主码流软解 ~0.3 核）
   │
-  ├─ 帧 1,2: continue（跳过处理，复用上次JPEG）
+  ├─ 帧 1: continue（跳帧 1/2，12.5fps 处理）
   │
-  └─ 帧 3: 全量处理 ↓
+  └─ 帧 2: 全量处理 ↓
        ├─ GlassDoorDetector.detect()
        │    3旋转ROI: center_gap(10°), left_door(31°), right_door(33°)
        │    7项: seam, panel, motion, diff, variance, edge, night
@@ -169,7 +169,7 @@ RTSP H.264 主码流 (Channels/101, 高分辨率)
        │
        ├─ overlay_bodies() → 彩色人体框 + 渐隐轨迹 + 质心 + 方向箭头
        ├─ overlay_hud() → 时间戳 + AI状态 + 开门次数 + 在内人数
-       ├─ JPEG encode (q=85) → rtsp_frame
+       ├─ JPEG encode (q=70) → rtsp_frame
        │
        └─ [if debug_viewers > 0]: 四画面合一 2×2 (generate_combined_debug_frame)
             ├─ 左上: 门线区域着色 + ROI旋转框 + 轨迹 + 参数面板
@@ -473,7 +473,8 @@ MQTT_CONFIG = {
 | **门状态卡滞后 30s** | 卡片与视觉检测不同步 | `pollScores()` 定义了但从未挂定时器 | 加 `setInterval(pollScores, 1000)` |
 | **pip 缓存占满磁盘** | 磁盘 94%，无法安装新包 | 7.1G 缓存未清理 | `rm -rf /root/.cache/pip` |
 | **onnxruntime 无 print 缓冲** | 模型加载成功但不显示日志 | Python print 写文件缓冲 | 改用 `nvidia-smi` 查 GPU 显存确认加载 |
-| **文字超出画面** | HUD 6.0 倍文右侧溢出 | 固定 x 坐标不随文字宽度变化 | `cv2.getTextSize` 实测宽度，右对齐 |
+| **HEVC→H.264 节省 66% CPU** | H.264 1440p 全帧率 CPU 99.9%→HEVC 软解比 H.264 贵 2-4× | 摄像头主码流默认 HEVC，ISAPI 改 H.264 后需 **重启摄像头** 才生效（`PUT /ISAPI/System/reboot`） |
+| **JPEG 编码吃满 CPU** | 1440p q=85 时编码占 ~50% CPU | q=70 肉眼几乎无差，CPU 降 60 个百分点 |
 
 ---
 
@@ -592,16 +593,15 @@ rm /tmp/buffalo_l.zip
 
 | 参数 | 值 | 说明 |
 |------|-----|------|
-| 编码 | H.264 主码流 | 高分辨率推理，解码 ~2-3核 |
-| YOLOv8n | **GPU (cuda:0)** | 人体检测，~278 MiB 显存 |
+| 编码 | H.264 主码流 1440p | ISAPI 设 H.264 后需重启摄像头 |
+| YOLOv8n | **GPU (cuda:0)** | 全帧率检测（`detect_interval=1`），~278 MiB |
 | YOLO11n-pose | **GPU (cuda:0)** | 骨骼检测，与 YOLO 共享显存 |
 | InsightFace | **GPU (CUDAExecProvider)** | 人脸检测+识别，~550 MiB |
-| 跳帧 | 1/3 | 每3帧处理1帧 |
-| 调试帧 | 懒加载 | debug_viewers=0 时不生成 |
-| JPEG quality | 85/65 | 主帧/调试帧 |
-| 门禁取流 | 每2帧存1帧 | 降低设备流处理频率 |
+| 跳帧 | 1/2 | 12.5fps 处理，解码每帧运行 |
+| JPEG quality | 70/65 | 主帧/调试帧（1440p q=85 时编码占 ~50% CPU） |
+| 门检测 | 每处理帧 | 12.5fps |
 
-**实测稳态**: GPU ~824 MiB 显存，CPU < 1 核。
+**实测稳态**: GPU ~1043 MiB (12%)，CPU 主线程 ~33%（核心处理）+ 解码线程低负载。
 
 > ⚠️ 部署必须用 `start.sh` 启动（设 `LD_LIBRARY_PATH` 指向 cu12 库），直接 `python app.py` 会导致 InsightFace 静默回退 CPU。
 
