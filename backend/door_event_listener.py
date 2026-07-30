@@ -1,16 +1,20 @@
 # -*- coding: utf-8 -*-
 """
-DS-K1T341M 门禁事件订阅 + 验证↔跨越关联绑定
+DS-K1T341M 门禁验证事件轮询 + 验证↔跨越关联绑定
 
-订阅门禁设备 ISAPI alertStream（刷卡/人脸验证通过事件），
-与视觉门线跨越事件在时间窗内关联：
-  验证通过 + 窗口内仅一人跨越 → 身份确定
-  → 回写 access_records + 人脸 embedding 积累进 face_samples 多样本图库
+原方案用 ISAPI alertStream 长连接订阅事件，但 DS-K1T341M 有并发限制
+(deployExceedMax) 导致新订阅被拒绝。改用 AcsEvent 轮询：
+  每 2s 查询最近验证记录 → 解析 major=5/minor=75(验证通过) →
+  查工号对应姓名 → 推送给 Correlator 与跨越事件关联绑定
+
+两路样本来源：
+- door_verify: 验证瞬间从门禁机正面抓拍的正脸（质量最高，2s内采样取最优）
+- door_bind:   跨越事件中监控机拍到的人脸（姿态多样性）
 """
+import json
 import re
 import threading
 import time
-import xml.etree.ElementTree as ET
 from collections import deque
 
 import numpy as np
@@ -24,27 +28,31 @@ WINDOW_BEFORE = 2.0
 WINDOW_AFTER = 15.0
 # 验证事件超过该时长未绑定则过期
 PENDING_TTL = WINDOW_AFTER + 5.0
-# face_samples 去重阈值：与已有样本相似度 ≥ 此值则不再积累
+# face_samples 去重阈值
 SAMPLE_DEDUP_SIM = 0.65
-# 每人样本上限（超出按 det_score 最低淘汰）
+# 每人样本上限
 MAX_SAMPLES_PER_PERSON = 20
 
-_EVENT_RE = re.compile(rb"<EventNotificationAlert.*?</EventNotificationAlert>", re.S)
+
+def _strip_trailing_commas(text):
+    return re.sub(r',\s*([}\]])', r'\1', text)
 
 
-class DoorEventListener:
-    """订阅 DS-K1T341M ISAPI alertStream 事件流"""
+class DoorEventPoller:
+    """轮询 DS-K1T341M AcsEvent 验证记录，替代 alertStream 长连接"""
 
     def __init__(self, device_config):
         self._cfg = device_config
         self._auth = HTTPDigestAuth(
             device_config["username"], device_config["password"])
         self._url = (f"http://{device_config['ip']}"
-                     f"/ISAPI/Event/notification/alertStream")
+                     f"/ISAPI/AccessControl/AcsEvent?format=json")
+        self._timeout = device_config.get("timeout", 8)
         self._running = False
         self._thread = None
         self._connected = False
         self._on_verification = None
+        self._last_serial = 0  # 上次处理的最大 serialNo，防重复
 
     @property
     def connected(self):
@@ -55,101 +63,150 @@ class DoorEventListener:
         if self._thread and self._thread.is_alive():
             return
         self._running = True
-        self._thread = threading.Thread(target=self._stream_loop, daemon=True)
+        self._thread = threading.Thread(target=self._poll_loop, daemon=True)
         self._thread.start()
-        print(f"[DoorEvt] 门禁事件订阅线程已启动 → {self._cfg['ip']}")
+        print(f"[DoorEvt] 门禁验证轮询已启动 → {self._cfg['ip']}")
 
-    def _stream_loop(self):
+    def _poll_loop(self):
         while self._running:
             try:
-                with requests.get(self._url, auth=self._auth, stream=True,
-                                  timeout=(5, 70)) as r:
-                    if r.status_code != 200:
-                        print(f"[DoorEvt] alertStream HTTP {r.status_code}，10s后重试")
-                        time.sleep(10)
-                        continue
+                events = self._fetch_recent_events()
+                if events is not None:
                     self._connected = True
-                    print("[DoorEvt] 事件流已连接")
-                    buf = b""
-                    for chunk in r.iter_content(chunk_size=4096):
-                        if not self._running:
-                            break
-                        buf += chunk
-                        buf = self._drain_events(buf)
-            except requests.exceptions.ReadTimeout:
-                print("[DoorEvt] 事件流读超时，重连...")
+                    for ev in events:
+                        if self._on_verification:
+                            self._on_verification(ev)
+                else:
+                    self._connected = False
             except Exception as e:
-                print(f"[DoorEvt] 事件流异常: {e}，10s后重连")
-            finally:
+                print(f"[DoorEvt] 轮询异常: {e}")
                 self._connected = False
-            if self._running:
-                time.sleep(10)
+            time.sleep(2.0)
 
-    def _drain_events(self, buf):
-        """从字节缓冲中提取完整事件块并解析"""
-        while True:
-            m = _EVENT_RE.search(buf)
-            if not m:
-                # 防无限增长，保留尾部可能不完整的一段
-                return buf[-65536:] if len(buf) > 65536 else buf
-            block = m.group(0)
-            buf = buf[m.end():]
-            try:
-                v = _parse_event_xml(block)
-            except Exception as e:
-                print(f"[DoorEvt] 事件解析失败: {e}")
-                continue
-            if v and self._on_verification:
-                self._on_verification(v)
+    def _fetch_recent_events(self):
+        """查询最近验证记录，返回解析后的验证事件列表
 
+        DS-K1T341M 的 Digest 认证与 requests.HTTPDigestAuth 不兼容，
+        改用 curl 子进程调用（已验证可用）。maxResults=5 防 JSON 截断。
+        
+        AcsEvent 按 serialNo 正序返回（最早的在前），需先查 totalMatches
+        计算偏移跳到最新记录附近。
+        """
+        try:
+            import subprocess
+            # 先查 totalMatches
+            body_total = json.dumps({
+                "AcsEventCond": {
+                    "searchID": "door-poller-total",
+                    "searchResultPosition": 0,
+                    "maxResults": 1,
+                    "major": 5,
+                    "minor": 0,
+                }
+            })
+            cmd_total = [
+                "curl", "-s", "-u", f"{self._cfg['username']}:{self._cfg['password']}",
+                "--digest", "--max-time", str(self._timeout),
+                "-H", "Content-Type: application/json",
+                "-d", body_total,
+                self._url,
+            ]
+            result_total = subprocess.run(cmd_total, capture_output=True, text=True, timeout=self._timeout + 2)
+            if result_total.returncode != 0:
+                return None
+            text_total = _strip_trailing_commas(result_total.stdout)
+            if not text_total or text_total.startswith("<?xml"):
+                return None
+            data_total = json.loads(text_total)
+            total_matches = (data_total.get("AcsEvent") or {}).get("totalMatches", 0)
+            if total_matches == 0:
+                return []
 
-def _parse_event_xml(block):
-    """解析 EventNotificationAlert；仅含身份信息的 AccessControllerEvent 算验证通过"""
-    text = block.decode("utf-8", errors="replace")
-    text = re.sub(r'\sxmlns="[^"]*"', "", text, count=1)
-    root = ET.fromstring(text)
+            # 计算偏移：查最后 maxResults 条（最新的）
+            max_results = 10
+            position = max(0, total_matches - max_results)
+            body = json.dumps({
+                "AcsEventCond": {
+                    "searchID": "door-poller",
+                    "searchResultPosition": position,
+                    "maxResults": max_results,
+                    "major": 5,
+                    "minor": 0,
+                }
+            })
+            cmd = [
+                "curl", "-s", "-u", f"{self._cfg['username']}:{self._cfg['password']}",
+                "--digest", "--max-time", str(self._timeout),
+                "-H", "Content-Type: application/json",
+                "-d", body,
+                self._url,
+            ]
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=self._timeout + 2)
+            if result.returncode != 0:
+                print(f"[DoorEvt] curl 失败: {result.stderr[:200]}")
+                return None
+            text = _strip_trailing_commas(result.stdout)
+            if not text or text.startswith("<?xml"):
+                print(f"[DoorEvt] AcsEvent 返回错误: {text[:200]}")
+                return None
+            data = json.loads(text)
+            info_list = (data.get("AcsEvent") or {}).get("InfoList", [])
+            if not info_list:
+                return []
 
-    def ft(tag):
-        el = root.find(f".//{tag}")
-        return el.text.strip() if el is not None and el.text else ""
-
-    if ft("eventType") != "AccessControllerEvent":
-        return None
-    employee_no = ft("employeeNoString")
-    name = ft("name")
-    if not employee_no and not name:
-        return None  # 验证失败/匿名事件无身份信息
-    v = {
-        "time": time.time(),
-        "device_time": ft("dateTime"),
-        "employee_no": employee_no,
-        "name": name,
-        "verify_mode": ft("currentVerifyMode"),
-        "attendance": ft("attendanceStatus"),
-        "card_no": ft("cardNo"),
-        "major": ft("majorEventType"),
-        "minor": ft("minorEventType"),
-    }
-    print(f"[DoorEvt] 验证通过: {name or employee_no} "
-          f"mode={v['verify_mode']} major={v['major']}/minor={v['minor']}")
-    return v
+            new_events = []
+            max_serial = self._last_serial
+            for info in info_list:
+                serial = info.get("serialNo", 0)
+                if serial <= self._last_serial:
+                    continue
+                max_serial = max(max_serial, serial)
+                minor = info.get("minor", 0)
+                if minor not in (75, 38):
+                    continue
+                emp = info.get("employeeNoString", "")
+                if not emp or emp == "0":
+                    continue
+                ev = {
+                    "time": time.time(),
+                    "device_time": info.get("time", ""),
+                    "employee_no": emp,
+                    "name": "",
+                    "verify_mode": "card" if minor == 75 else "face",
+                    "attendance": info.get("attendanceStatus", "undefined"),
+                    "card_no": info.get("cardNo", ""),
+                    "major": info.get("major", 5),
+                    "minor": minor,
+                    "serial_no": serial,
+                }
+                person = person_db.find_person_by_employee(emp)
+                if person:
+                    ev["name"] = person["name"]
+                new_events.append(ev)
+                print(f"[DoorEvt] 验证通过: {ev['name'] or ev['employee_no']} "
+                      f"mode={ev['verify_mode']} serial={serial}")
+                import sys
+                sys.stdout.flush()
+            self._last_serial = max_serial
+            return new_events
+        except subprocess.TimeoutExpired:
+            print("[DoorEvt] curl 超时")
+            return None
+        except Exception as e:
+            print(f"[DoorEvt] AcsEvent 解析异常: {e}")
+            return None
 
 
 class VerificationCorrelator:
-    """门禁验证事件 ↔ 视觉跨越事件关联绑定（自举式身份标注）
-
-    两路样本来源：
-    - door_verify: 验证瞬间从门禁机正面抓拍的正脸（质量最高，2s内采样取最优）
-    - door_bind:   跨越事件中监控机拍到的人脸（姿态多样性）
-    """
+    """门禁验证事件 ↔ 视觉跨越事件关联绑定（自举式身份标注）"""
 
     def __init__(self, person_tracker, door_capture=None, on_bind=None):
         self._tracker = person_tracker
         self._door_capture = door_capture
-        self._on_bind = on_bind  # callback(dict) → WS 推送等
-        self._pending = deque(maxlen=50)     # 未结案的验证事件
-        self._crossings = deque(maxlen=50)   # 最近跨越事件
-        self._bindings = deque(maxlen=100)   # 绑定结果（调试展示）
+        self._on_bind = on_bind
+        self._pending = deque(maxlen=50)
+        self._crossings = deque(maxlen=50)
+        self._bindings = deque(maxlen=100)
         self._lock = threading.Lock()
 
     # ---- 事件入口 ----
@@ -159,7 +216,6 @@ class VerificationCorrelator:
             v["_db_id"] = person_db.insert_door_verification(v)
             self._pending.append(v)
             self._resolve_locked()
-        # 验证瞬间的门禁机正脸抓拍（异步采样取最优）
         self._harvest_doorcam_face(v)
 
     def on_crossings(self, events):
@@ -188,7 +244,6 @@ class VerificationCorrelator:
             if not cands:
                 continue
 
-            # 设备提供考勤方向时按方向过滤候选
             if v.get("attendance") in ("checkIn", "checkOut"):
                 pool = [c for c in cands if self._direction_ok(v, c)]
             else:
@@ -201,7 +256,7 @@ class VerificationCorrelator:
                     f"窗口内{len(pool)}人跨越，无法确定身份（疑似尾随）")
                 continue
             if not pool:
-                continue  # 方向不符的候选不算数，继续等
+                continue
 
             self._bind_locked(v, pool[0])
 
@@ -225,7 +280,6 @@ class VerificationCorrelator:
             return
         pid, pname = person["id"], person["name"]
 
-        # 冲突：视觉人脸已识别为他人 → 不覆盖，记录（疑似代刷/尾随）
         face_pid = c.get("person_id")
         conflict = bool(face_pid and face_pid != pid)
 
@@ -260,7 +314,6 @@ class VerificationCorrelator:
                 print(f"[Correlator] on_bind 回调异常: {e}")
 
     def _harvest_sample_locked(self, person_id, c):
-        """跨越事件（监控机）人脸特征积累进 face_samples"""
         info = self._tracker.pop_event_embedding(c["id"])
         if not info:
             return False
@@ -270,7 +323,6 @@ class VerificationCorrelator:
             photo_path=c.get("face_photo"), source="door_bind")
 
     def _harvest_doorcam_face(self, v):
-        """验证瞬间从门禁机抓正脸：2s 内采样 5 次取最优，异步线程执行"""
         if not self._door_capture:
             return
 
@@ -281,7 +333,7 @@ class VerificationCorrelator:
                 if not person:
                     return
                 pid = person["id"]
-                best = None  # (det, embedding, face_jpeg)
+                best = None
                 for _ in range(5):
                     for emb, det, fjpeg in self._door_capture.detect_faces_now():
                         if det >= 0.45 and (best is None or det > best[0]):
@@ -302,7 +354,6 @@ class VerificationCorrelator:
         threading.Thread(target=worker, daemon=True).start()
 
     def _store_sample(self, person_id, emb, det, photo_path=None, source="door_bind"):
-        """人脸样本去重入库：与主特征及已有样本相似度≥阈值则跳过"""
         main = person_db.get_person_by_id(person_id)
         if main and main["face_embedding"]:
             ref = np.frombuffer(main["face_embedding"], dtype=np.float32)

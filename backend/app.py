@@ -27,7 +27,7 @@ from face_recognizer import FaceRecognizer
 import db
 import person_db
 from person_tracker import PersonTracker
-from door_event_listener import DoorEventListener, VerificationCorrelator
+from door_event_listener import DoorEventPoller, VerificationCorrelator
 
 app = Flask(__name__)
 CORS(app, resources={r"/*": {"origins": "*"}})
@@ -165,8 +165,8 @@ face_recognizer = FaceRecognizer()
 person_tracker.face_recognizer = face_recognizer
 door_capture = DoorCapture(DOOR_DEVICE_CONFIG, face_recognizer)
 
-# 门禁事件订阅 + 验证↔跨越关联绑定
-door_event_listener = DoorEventListener(DOOR_DEVICE_CONFIG)
+# 门禁验证轮询 + 验证↔跨越关联绑定
+door_event_poller = DoorEventPoller(DOOR_DEVICE_CONFIG)
 correlator = VerificationCorrelator(person_tracker, door_capture=door_capture)
 
 person_events = []  # 最近的人员进出事件
@@ -1159,7 +1159,7 @@ def get_door_verifications():
         "data": {
             "pending": correlator.get_recent_verifications(20),
             "bindings": correlator.get_bindings(20),
-            "listener_connected": door_event_listener.connected,
+            "listener_connected": door_event_poller.connected,
         },
         "message": "success",
     })
@@ -1372,9 +1372,9 @@ if __name__ == "__main__":
     # 启动门禁设备取流（DS-K1T341M）
     door_capture.start()
 
-    # 启动门禁事件订阅（ISAPI alertStream）
-    door_event_listener.start(on_verification=correlator.on_verification)
-    print("[DoorEvt] 门禁事件订阅已启动")
+    # 启动门禁验证轮询（AcsEvent 轮询，替代 alertStream）
+    door_event_poller.start(on_verification=correlator.on_verification)
+    print("[DoorEvt] 门禁验证轮询已启动")
 
     # 启动 MQTT 客户端
     start_mqtt()
