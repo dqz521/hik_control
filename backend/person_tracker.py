@@ -106,8 +106,9 @@ class PersonTracker:
         self._scale_x = 1.0
         self._scale_y = 1.0
 
-        # 人脸识别器（由 app.py 注入）
+        # 人脸/行人识别器（由 app.py 注入）
         self.face_recognizer = None
+        self.reid_recognizer = None
         # 门状态引用（由 app.py 注入，{visual_detected: bool, ...}）
         self.door_state = {"visual_detected": False}
 
@@ -218,6 +219,35 @@ class PersonTracker:
 
         return None, events
 
+    def collect_reid_samples(self, frame):
+        """对当前活动轨迹采集人体外观 embedding，供门禁会话确认后入库。"""
+        if self.reid_recognizer is None:
+            return []
+        captured = []
+        h, w = frame.shape[:2]
+        for tid, track in self.tracks.items():
+            x, y, bw, bh = track["bbox"]
+            x1 = max(0, int(x)); y1 = max(0, int(y))
+            x2 = min(w, int(x + bw)); y2 = min(h, int(y + bh))
+            if x2 <= x1 or y2 <= y1 or (y2 - y1) < 80 or (x2 - x1) < 30:
+                continue
+            emb = self.reid_recognizer.embed(frame[y1:y2, x1:x2])
+            if emb is None or emb.ndim != 1 or not np.all(np.isfinite(emb)):
+                continue
+            norm = float(np.linalg.norm(emb))
+            if norm < 0.5:
+                continue
+            emb = (emb / norm).astype(np.float32)
+            samples = track["reid_samples"]
+            # 连续帧几乎相同的向量视为重复帧，只保留有效变化样本
+            if samples and float(np.dot(samples[-1], emb)) >= 0.995:
+                continue
+            samples.append(emb)
+            if len(samples) > 80:
+                del samples[:-80]
+            captured.append((tid, emb))
+        return captured
+
     def _detect_persons(self, frame):
         """YOLO 人体检测，返回 [(x, y, w, h, conf), ...]"""
         if not self._ensure_yolo():
@@ -287,6 +317,7 @@ class PersonTracker:
                     "color": _PALETTE[tid % len(_PALETTE)],
                     "name": None,
                     "person_id": None,
+                    "reid_samples": [],       # 当前轨迹期间采集的 Re-ID embedding
                 }
 
     def _check_crossings(self, frame_h, frame_w, original_frame=None):
@@ -431,6 +462,7 @@ class PersonTracker:
 
             return {
                 "id": record_id,
+                "track_id": tid,
                 "type": direction,
                 "person_id": person_id,
                 "person_name": person_name,
@@ -919,3 +951,8 @@ class PersonTracker:
     def pop_event_embedding(self, record_id):
         """取出跨越事件缓存的人脸特征（门禁绑定积累样本用），取后删除"""
         return self._event_embeddings.pop(record_id, None)
+
+    def get_reid_samples(self, track_id):
+        """获取当前轨迹期间采集的 Re-ID embedding。"""
+        track = self.tracks.get(track_id)
+        return list(track.get("reid_samples", [])) if track else []

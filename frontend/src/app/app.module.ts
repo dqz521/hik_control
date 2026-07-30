@@ -8,11 +8,13 @@ import { AppComponent } from './app.component';
 import { DoorControlComponent } from './components/door-control/door-control.component';
 import { DoorStreamComponent } from './components/door-stream/door-stream.component';
 import { FaceManagementComponent } from './components/face-management/face-management.component';
+import { LogViewerComponent } from './components/log-viewer/log-viewer.component';
 
 const routes: Routes = [
   { path: '', component: DoorControlComponent },
   { path: 'door-stream', component: DoorStreamComponent },
   { path: 'faces', component: FaceManagementComponent },
+  { path: 'logs', component: LogViewerComponent },
   { path: '**', redirectTo: '' }
 ];
 
@@ -21,7 +23,8 @@ const routes: Routes = [
     AppComponent,
     DoorControlComponent,
     DoorStreamComponent,
-    FaceManagementComponent
+    FaceManagementComponent,
+    LogViewerComponent
   ],
   imports: [
     BrowserModule,

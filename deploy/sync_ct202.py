@@ -12,7 +12,7 @@ base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # 上传更新的后端文件
 for f in ["app.py", "door_capture.py", "person_tracker.py", "person_db.py",
-           "face_recognizer.py", "door_detector.py", "db.py",
+           "face_recognizer.py", "reid_recognizer.py", "door_detector.py", "db.py",
            "door_event_listener.py"]:
     scp.put(os.path.join(base, "backend", f), f"/opt/hik_control/backend/{f}")
     print(f"  ✓ {f}")

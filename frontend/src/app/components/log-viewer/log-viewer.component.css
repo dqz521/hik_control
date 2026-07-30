@@ -1,0 +1,23 @@
+.log-page {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.log-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 18px 22px;
+  background: rgba(17, 24, 51, .82);
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+}
+
+h2 { margin: 0 0 5px; color: var(--text-accent); }
+.hint, .log-status { color: var(--text-secondary); font-size: 12px; }
+.actions { display: flex; align-items: center; gap: 10px; color: var(--text-secondary); font-size: 12px; }
+button { padding: 7px 14px; border: 1px solid var(--border-color); border-radius: 4px; background: rgba(0, 180, 255, .12); color: var(--text-accent); cursor: pointer; }
+.log-console { flex: 1; min-height: 0; overflow: auto; margin: 0; padding: 16px; background: #070b14; border: 1px solid #1c2c42; border-radius: 8px; color: #b8e7ff; font: 12px/1.55 Consolas, monospace; white-space: pre-wrap; }

@@ -47,6 +47,13 @@ import { filter } from 'rxjs/operators';
             </svg>
             人脸管理
           </a>
+          <a class="nav-link" routerLink="/logs" routerLinkActive="active">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <rect x="4" y="3" width="16" height="18" rx="2"/>
+              <path d="M8 8h8M8 12h8M8 16h5"/>
+            </svg>
+            运行日志
+          </a>
         </nav>
         <div class="header-right">
           <div class="system-status">

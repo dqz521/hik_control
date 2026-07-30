@@ -1,0 +1,15 @@
+<section class="log-page">
+  <div class="log-toolbar">
+    <div>
+      <h2>运行日志</h2>
+      <span class="hint">门禁验证、跨越绑定、Re-ID、样本入库</span>
+    </div>
+    <div class="actions">
+      <label><input type="checkbox" [(ngModel)]="autoRefresh"> 自动刷新</label>
+      <button (click)="load()">刷新</button>
+      <button (click)="clearView()">清空视图</button>
+    </div>
+  </div>
+  <div class="log-status">{{ loading ? '读取中...' : '最近 ' + lines.length + ' 行' }}</div>
+  <pre class="log-console"><code><ng-container *ngFor="let line of lines; trackBy: trackLine">{{ line }}</ng-container></code></pre>
+</section>

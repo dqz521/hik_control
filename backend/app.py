@@ -24,6 +24,7 @@ from flask_socketio import SocketIO, emit
 from door_detector import GlassDoorDetector
 from door_capture import DoorCapture
 from face_recognizer import FaceRecognizer
+from reid_recognizer import ReIDRecognizer
 import db
 import person_db
 from person_tracker import PersonTracker
@@ -162,7 +163,9 @@ door_detector = GlassDoorDetector()
 # ============================================================
 person_tracker = PersonTracker()
 face_recognizer = FaceRecognizer()
+reid_recognizer = ReIDRecognizer()
 person_tracker.face_recognizer = face_recognizer
+person_tracker.reid_recognizer = reid_recognizer
 door_capture = DoorCapture(DOOR_DEVICE_CONFIG, face_recognizer)
 
 # 门禁验证轮询 + 验证↔跨越关联绑定
@@ -316,6 +319,12 @@ def rtsp_capture_loop():
                 # ---- 人员追踪（YOLO: 960x540 高分辨率推理）----
                 small_frame = cv2.resize(frame, (960, 540))
                 _, pevents = person_tracker.process_frame(small_frame, original_frame=frame)
+                try:
+                    reid_frame_samples = person_tracker.collect_reid_samples(small_frame)
+                    correlator.collect_reid_samples(reid_frame_samples)
+                    correlator.tick()
+                except Exception as e:
+                    print(f"[ReID] 逐帧采集异常: {e}")
                 if pevents:
                     with person_events_lock:
                         person_events.extend(pevents)
@@ -1149,6 +1158,20 @@ def get_logs():
     """获取操作日志"""
     limit = request.args.get("limit", 20, type=int)
     return jsonify({"code": 0, "data": access_log[:limit], "message": "success"})
+
+
+@app.route("/api/logs/backend", methods=["GET"])
+def get_backend_logs():
+    """读取后端运行日志，供前端调试页使用"""
+    limit = min(request.args.get("limit", 200, type=int), 1000)
+    log_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "logs", "backend.log")
+    log_path = os.path.abspath(log_path)
+    try:
+        with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()[-limit:]
+        return jsonify({"code": 0, "data": lines, "message": "success"})
+    except Exception as e:
+        return jsonify({"code": 1, "data": [], "message": str(e)})
 
 
 @app.route("/api/door/verifications", methods=["GET"])

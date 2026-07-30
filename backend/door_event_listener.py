@@ -23,9 +23,9 @@ from requests.auth import HTTPDigestAuth
 
 import person_db
 
-# 关联窗口（秒）：验证事件前 WINDOW_BEFORE ~ 后 WINDOW_AFTER 内的跨越
-WINDOW_BEFORE = 2.0
-WINDOW_AFTER = 15.0
+# 关联窗口（秒）：验证事件前 5 秒 ~ 后 20 秒内的跨越
+WINDOW_BEFORE = 5.0
+WINDOW_AFTER = 20.0
 # 验证事件超过该时长未绑定则过期
 PENDING_TTL = WINDOW_AFTER + 5.0
 # face_samples 去重阈值
@@ -207,6 +207,7 @@ class VerificationCorrelator:
         self._pending = deque(maxlen=50)
         self._crossings = deque(maxlen=50)
         self._bindings = deque(maxlen=100)
+        self._session_samples = {}  # verification db_id -> {track_id: [embedding, ...]}
         self._lock = threading.Lock()
 
     # ---- 事件入口 ----
@@ -217,6 +218,33 @@ class VerificationCorrelator:
             self._pending.append(v)
             self._resolve_locked()
         self._harvest_doorcam_face(v)
+
+    def tick(self):
+        """由视频主循环周期调用，推进25秒会话到期确认。"""
+        with self._lock:
+            self._resolve_locked()
+
+    def collect_reid_samples(self, samples):
+        """把当前帧各轨迹的 Re-ID embedding 放入所有活动验证会话。"""
+        if not samples:
+            return
+        now = time.time()
+        with self._lock:
+            for v in self._pending:
+                if v["status"] != "pending":
+                    continue
+                if now - v["time"] < -WINDOW_BEFORE or now - v["time"] > WINDOW_AFTER:
+                    continue
+                session = self._session_samples.setdefault(v["_db_id"], {})
+                for tid, emb in samples:
+                    if emb is None or not np.all(np.isfinite(emb)):
+                        continue
+                    track_samples = session.setdefault(tid, [])
+                    if track_samples and float(np.dot(track_samples[-1], emb)) >= 0.995:
+                        continue
+                    track_samples.append(emb)
+                    if len(track_samples) > 80:
+                        del track_samples[:-80]
 
     def on_crossings(self, events):
         now = time.time()
@@ -233,32 +261,21 @@ class VerificationCorrelator:
         for v in self._pending:
             if v["status"] != "pending":
                 continue
-            if now - v["time"] > PENDING_TTL:
-                v["status"] = "expired"
-                self._finish_locked(v, None, "超时未匹配到跨越")
+            if now - v["time"] > WINDOW_AFTER:
+                # 窗口结束后才确认：窗口内必须恰好一个跨越者
+                cands = [c for c in self._crossings
+                         if not c.get("_bound")
+                         and -WINDOW_BEFORE <= (c["_ts"] - v["time"]) <= WINDOW_AFTER]
+                if len(cands) == 1:
+                    self._bind_locked(v, cands[0])
+                elif len(cands) > 1:
+                    v["status"] = "ambiguous"
+                    self._finish_locked(v, None, f"窗口内{len(cands)}人跨越，无法确定身份（疑似尾随）")
+                else:
+                    v["status"] = "expired"
+                    self._finish_locked(v, None, "25秒窗口内未匹配到跨越")
                 continue
 
-            cands = [c for c in self._crossings
-                     if not c["_bound"]
-                     and -WINDOW_BEFORE <= (c["_ts"] - v["time"]) <= WINDOW_AFTER]
-            if not cands:
-                continue
-
-            if v.get("attendance") in ("checkIn", "checkOut"):
-                pool = [c for c in cands if self._direction_ok(v, c)]
-            else:
-                pool = cands
-
-            if len(pool) > 1:
-                v["status"] = "ambiguous"
-                self._finish_locked(
-                    v, None,
-                    f"窗口内{len(pool)}人跨越，无法确定身份（疑似尾随）")
-                continue
-            if not pool:
-                continue
-
-            self._bind_locked(v, pool[0])
 
     @staticmethod
     def _direction_ok(v, c):
@@ -291,12 +308,13 @@ class VerificationCorrelator:
             c["is_stranger"] = False
             person_db.update_access_record_identity(c["id"], pid, pname)
             harvested = self._harvest_sample_locked(pid, c)
+            reid_count = self._harvest_reid_session(pid, v, c)
 
         v["status"] = "conflict" if conflict else "bound"
         if conflict:
             detail = f"视觉识别为他人(id={face_pid})，疑似代刷/尾随"
         else:
-            detail = "绑定成功" + ("+样本入库" if harvested else "")
+            detail = "绑定成功" + ("+人脸样本" if harvested else "") + (f"+ReID样本{reid_count}" if reid_count else "")
         self._finish_locked(v, c, detail, person_id=pid)
 
         if not conflict and self._on_bind:
@@ -321,6 +339,21 @@ class VerificationCorrelator:
         return self._store_sample(
             person_id, emb, det,
             photo_path=c.get("face_photo"), source="door_bind")
+
+    def _harvest_reid_session(self, person_id, v, c):
+        """窗口结束后把唯一跨越轨迹的逐帧 Re-ID 样本入库。"""
+        track_id = c.get("track_id")
+        session = self._session_samples.pop(v["_db_id"], {})
+        samples = session.get(track_id, [])
+        if not samples:
+            return 0
+        added = 0
+        for emb in samples:
+            if self._store_sample(person_id, emb, 0.0, source="door_bind", sample_type="reid"):
+                added += 1
+            if added >= MAX_SAMPLES_PER_PERSON:
+                break
+        return added
 
     def _harvest_doorcam_face(self, v):
         if not self._door_capture:
@@ -353,20 +386,20 @@ class VerificationCorrelator:
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _store_sample(self, person_id, emb, det, photo_path=None, source="door_bind"):
+    def _store_sample(self, person_id, emb, det, photo_path=None, source="door_bind", sample_type="face"):
         main = person_db.get_person_by_id(person_id)
-        if main and main["face_embedding"]:
+        if sample_type == "face" and main and main["face_embedding"]:
             ref = np.frombuffer(main["face_embedding"], dtype=np.float32)
-            if ref.size == 512 and float(np.dot(emb, ref)) >= SAMPLE_DEDUP_SIM:
+            if ref.size == emb.size and float(np.dot(emb, ref)) >= SAMPLE_DEDUP_SIM:
                 return False
-        for s in person_db.get_face_samples_for_person(person_id, "face"):
+        for s in person_db.get_face_samples_for_person(person_id, sample_type):
             old = np.frombuffer(s["embedding"], dtype=np.float32)
-            if old.size == 512 and float(np.dot(emb, old)) >= SAMPLE_DEDUP_SIM:
+            if old.size == emb.size and float(np.dot(emb, old)) >= SAMPLE_DEDUP_SIM:
                 return False
         person_db.add_face_sample(
             person_id, emb.astype(np.float32).tobytes(),
             source=source, photo_path=photo_path,
-            det_score=det, max_keep=MAX_SAMPLES_PER_PERSON)
+            det_score=det, sample_type=sample_type, max_keep=MAX_SAMPLES_PER_PERSON)
         print(f"[Correlator] 样本入库({source}): person_id={person_id} det={det:.2f}")
         return True
 
