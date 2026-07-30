@@ -78,11 +78,45 @@ def init_person_db():
         )
     ''')
 
+    # 人脸多样本图库（门禁验证自举积累 + 手工注册）
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS face_samples (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            person_id INTEGER NOT NULL,
+            embedding BLOB NOT NULL,
+            sample_type TEXT DEFAULT 'face',
+            source TEXT DEFAULT '',
+            photo_path TEXT DEFAULT NULL,
+            det_score REAL DEFAULT 0,
+            created_at DATETIME DEFAULT (datetime('now', 'localtime')),
+            FOREIGN KEY (person_id) REFERENCES known_persons(id)
+        )
+    ''')
+
+    # 门禁验证事件 ↔ 跨越绑定记录
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS door_verifications (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts TEXT NOT NULL,
+            employee_no TEXT DEFAULT '',
+            name TEXT DEFAULT '',
+            verify_mode TEXT DEFAULT '',
+            attendance TEXT DEFAULT '',
+            person_id INTEGER DEFAULT NULL,
+            cross_record_id INTEGER DEFAULT NULL,
+            status TEXT DEFAULT 'pending',
+            detail TEXT DEFAULT '',
+            created_at DATETIME DEFAULT (datetime('now', 'localtime'))
+        )
+    ''')
+
     # 索引
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_access_time ON access_records(timestamp DESC)')
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_access_person ON access_records(person_id)')
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_access_direction ON access_records(direction)')
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_stranger_seen ON stranger_records(last_seen DESC)')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_face_samples_person ON face_samples(person_id)')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_door_verify_ts ON door_verifications(ts DESC)')
 
     conn.commit()
     conn.close()
@@ -386,6 +420,126 @@ def get_all_face_embeddings():
         rows = conn.execute(
             'SELECT id, name, face_embedding FROM known_persons '
             'WHERE is_active=1 AND face_embedding IS NOT NULL'
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def find_person_by_employee(employee_no):
+    """按工号查人员（设备同步时工号写在 department 字段）"""
+    if not employee_no:
+        return None
+    with get_person_conn() as conn:
+        return conn.execute(
+            'SELECT * FROM known_persons WHERE department=? AND is_active=1',
+            (employee_no,)
+        ).fetchone()
+
+
+def find_person_by_name(name):
+    """按姓名查人员"""
+    if not name:
+        return None
+    with get_person_conn() as conn:
+        return conn.execute(
+            'SELECT * FROM known_persons WHERE name=? AND is_active=1',
+            (name,)
+        ).fetchone()
+
+
+def update_access_record_identity(record_id, person_id, person_name):
+    """回写跨越记录的身份（门禁绑定后修正陌生人记录）"""
+    with get_person_conn() as conn:
+        conn.execute(
+            'UPDATE access_records SET person_id=?, person_name=?, is_stranger=0 WHERE id=?',
+            (person_id, person_name, record_id)
+        )
+        conn.commit()
+
+
+# ============================================================
+# 人脸多样本图库（门禁验证自举积累）
+# ============================================================
+
+def add_face_sample(person_id, embedding_bytes, source="door_bind",
+                    photo_path=None, det_score=0.0, sample_type="face",
+                    max_keep=20):
+    """写入人脸样本；每人每类型超出 max_keep 时按 det_score 最低淘汰"""
+    with get_person_conn() as conn:
+        conn.execute(
+            '''INSERT INTO face_samples (person_id, embedding, sample_type, source, photo_path, det_score)
+               VALUES (?,?,?,?,?,?)''',
+            (person_id, embedding_bytes, sample_type, source, photo_path, det_score)
+        )
+        rows = conn.execute(
+            '''SELECT id FROM face_samples WHERE person_id=? AND sample_type=?
+               ORDER BY det_score DESC, id DESC''',
+            (person_id, sample_type)
+        ).fetchall()
+        if len(rows) > max_keep:
+            drop_ids = [r["id"] for r in rows[max_keep:]]
+            conn.execute(
+                f'DELETE FROM face_samples WHERE id IN ({",".join("?" * len(drop_ids))})',
+                drop_ids
+            )
+        conn.commit()
+
+
+def get_all_face_samples(sample_type="face"):
+    """获取全部有效样本（匹配库用，关联姓名）"""
+    with get_person_conn() as conn:
+        return conn.execute(
+            '''SELECT s.id, s.person_id, s.embedding, s.det_score, s.source, k.name
+               FROM face_samples s JOIN known_persons k ON k.id = s.person_id
+               WHERE s.sample_type=? AND k.is_active=1''',
+            (sample_type,)
+        ).fetchall()
+
+
+def get_face_samples_for_person(person_id, sample_type="face"):
+    """获取某人的全部样本（去重判定用）"""
+    with get_person_conn() as conn:
+        return conn.execute(
+            'SELECT id, embedding, det_score FROM face_samples '
+            'WHERE person_id=? AND sample_type=?',
+            (person_id, sample_type)
+        ).fetchall()
+
+
+# ============================================================
+# 门禁验证事件记录
+# ============================================================
+
+def insert_door_verification(v):
+    """记录门禁验证事件，返回行 id"""
+    with get_person_conn() as conn:
+        cur = conn.execute(
+            '''INSERT INTO door_verifications (ts, employee_no, name, verify_mode, attendance, status)
+               VALUES (?,?,?,?,?,'pending')''',
+            (datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+             v.get("employee_no", ""), v.get("name", ""),
+             v.get("verify_mode", ""), v.get("attendance", ""))
+        )
+        conn.commit()
+        return cur.lastrowid
+
+
+def set_door_verification_result(vid, status, person_id=None, cross_record_id=None, detail=""):
+    """更新验证事件的绑定结果"""
+    with get_person_conn() as conn:
+        conn.execute(
+            '''UPDATE door_verifications
+               SET status=?, person_id=?, cross_record_id=?, detail=? WHERE id=?''',
+            (status, person_id, cross_record_id, detail, vid)
+        )
+        conn.commit()
+
+
+def get_recent_door_verifications(limit=50):
+    """最近门禁验证事件（调试 API 用）"""
+    with get_person_conn() as conn:
+        rows = conn.execute(
+            'SELECT * FROM door_verifications ORDER BY id DESC LIMIT ?',
+            (limit,)
         ).fetchall()
         return [dict(r) for r in rows]
 

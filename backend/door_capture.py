@@ -165,6 +165,29 @@ class DoorCapture:
         with self._frame_lock:
             return self._frame
 
+    def detect_faces_now(self):
+        """从当前门禁画面检测人脸，返回 [(embedding, det_score, face_jpeg), ...]
+
+        门禁机为正面平视机位，验证瞬间拍到的是高质量正脸。
+        """
+        if not self._face_rec:
+            return []
+        jpeg = self.get_frame()
+        if not jpeg:
+            return []
+        arr = np.frombuffer(jpeg, dtype=np.uint8)
+        frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if frame is None:
+            return []
+        results = []
+        try:
+            for bbox, embedding, det_score in self._face_rec.detect_and_embed(frame):
+                face_jpeg = self._face_rec.crop_face(frame, bbox, expand=0.4)
+                results.append((embedding, det_score, face_jpeg))
+        except Exception as e:
+            print(f"[DoorCap] 即时人脸检测异常: {e}")
+        return results
+
     @property
     def connected(self):
         return self._connected

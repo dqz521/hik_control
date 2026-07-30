@@ -99,6 +99,8 @@ class PersonTracker:
 
         # 事件
         self.recent_events = deque(maxlen=50)
+        # 跨越事件的人脸特征缓存 {record_id: (embedding, det_score)}，供门禁绑定积累样本
+        self._event_embeddings = {}
 
         # 坐标缩放
         self._scale_x = 1.0
@@ -359,6 +361,8 @@ class PersonTracker:
         is_stranger = 1
         confidence = track.get("conf", 0.5)
         face_photo_path = None
+        best_embedding = None
+        best_det = 0.0
 
         # 人脸识别
         if original_frame is not None and self.face_recognizer is not None:
@@ -377,16 +381,18 @@ class PersonTracker:
                     max(0, ox1):min(sw, ox2)
                 ]
                 if face_region.size > 0:
-                    faces = self.face_recognizer.recognize(face_region)
-                    if faces:
-                        best = max(faces, key=lambda f: f["det_score"])
-                        person_name = best["name"]
-                        person_id = best["person_id"]
-                        is_stranger = 0 if person_id else 1
-                        if best.get("similarity"):
-                            confidence = best["similarity"]
+                    detections = self.face_recognizer.detect_and_embed(face_region)
+                    if detections:
+                        bbox, embedding, det_score = max(detections, key=lambda d: d[2])
+                        best_embedding = embedding
+                        best_det = det_score
+                        m = self.face_recognizer.match(embedding)
+                        if m:
+                            person_id, person_name, sim = m
+                            is_stranger = 0
+                            confidence = sim
                         # 保存人脸截图
-                        face_jpeg = self.face_recognizer.crop_face(face_region, best["bbox"])
+                        face_jpeg = self.face_recognizer.crop_face(face_region, bbox)
                         if face_jpeg:
                             ts = now.strftime("%Y%m%d_%H%M%S")
                             fname = f"cross_{tid}_{direction}_{ts}.jpg"
@@ -416,6 +422,12 @@ class PersonTracker:
                 person_db.upsert_daily_personnel()
             else:
                 person_db.upsert_daily_personnel_exit()
+
+            # 缓存跨越事件的人脸特征（供门禁验证绑定后积累样本）
+            if best_embedding is not None:
+                self._event_embeddings[record_id] = (best_embedding, best_det)
+                if len(self._event_embeddings) > 100:
+                    self._event_embeddings.pop(next(iter(self._event_embeddings)))
 
             return {
                 "id": record_id,
@@ -903,3 +915,7 @@ class PersonTracker:
 
     def get_recent_events(self):
         return list(self.recent_events)
+
+    def pop_event_embedding(self, record_id):
+        """取出跨越事件缓存的人脸特征（门禁绑定积累样本用），取后删除"""
+        return self._event_embeddings.pop(record_id, None)

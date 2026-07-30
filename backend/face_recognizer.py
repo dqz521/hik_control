@@ -89,6 +89,15 @@ class FaceRecognizer:
                         "name": r["name"],
                         "embedding": emb,
                     })
+            # 融合多样本图库（门禁验证自举积累的正脸/多姿态样本）
+            for s in person_db.get_all_face_samples("face"):
+                emb = np.frombuffer(s["embedding"], dtype=np.float32)
+                if emb.size == 512:
+                    gallery.append({
+                        "person_id": s["person_id"],
+                        "name": s["name"],
+                        "embedding": emb,
+                    })
             self._gallery = gallery
             self._gallery_ts = now
         except Exception as e:

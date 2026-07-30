@@ -27,6 +27,7 @@ from face_recognizer import FaceRecognizer
 import db
 import person_db
 from person_tracker import PersonTracker
+from door_event_listener import DoorEventListener, VerificationCorrelator
 
 app = Flask(__name__)
 CORS(app, resources={r"/*": {"origins": "*"}})
@@ -163,6 +164,11 @@ person_tracker = PersonTracker()
 face_recognizer = FaceRecognizer()
 person_tracker.face_recognizer = face_recognizer
 door_capture = DoorCapture(DOOR_DEVICE_CONFIG, face_recognizer)
+
+# 门禁事件订阅 + 验证↔跨越关联绑定
+door_event_listener = DoorEventListener(DOOR_DEVICE_CONFIG)
+correlator = VerificationCorrelator(person_tracker, door_capture=door_capture)
+
 person_events = []  # 最近的人员进出事件
 person_events_lock = threading.Lock()
 
@@ -316,6 +322,11 @@ def rtsp_capture_loop():
                         if len(person_events) > 50:
                             person_events = person_events[-50:]
                     socketio.emit("person_events", pevents)
+                    # 推送给验证↔跨越关联绑定器
+                    try:
+                        correlator.on_crossings(pevents)
+                    except Exception as e:
+                        print(f"[Correlator] 跨越推送异常: {e}")
                     try:
                         inside = person_db.get_currently_inside()
                         socketio.emit("personnel_update", {
@@ -1140,6 +1151,39 @@ def get_logs():
     return jsonify({"code": 0, "data": access_log[:limit], "message": "success"})
 
 
+@app.route("/api/door/verifications", methods=["GET"])
+def get_door_verifications():
+    """门禁验证事件调试：最近验证记录 + 绑定结果"""
+    return jsonify({
+        "code": 0,
+        "data": {
+            "pending": correlator.get_recent_verifications(20),
+            "bindings": correlator.get_bindings(20),
+            "listener_connected": door_event_listener.connected,
+        },
+        "message": "success",
+    })
+
+
+@app.route("/api/door/face-samples/<int:person_id>", methods=["GET"])
+def get_face_samples(person_id):
+    """查看某人的多样本图库（调试用）"""
+    try:
+        samples = person_db.get_face_samples_for_person(person_id, "face")
+        person = person_db.get_person_by_id(person_id)
+        return jsonify({
+            "code": 0,
+            "data": {
+                "person_name": person["name"] if person else None,
+                "count": len(samples),
+                "samples": [{"id": s["id"], "det_score": s["det_score"]} for s in samples],
+            },
+            "message": "success",
+        })
+    except Exception as e:
+        return jsonify({"code": 1, "message": str(e)})
+
+
 # ============================================================
 # WebSocket 事件
 # ============================================================
@@ -1327,6 +1371,10 @@ if __name__ == "__main__":
 
     # 启动门禁设备取流（DS-K1T341M）
     door_capture.start()
+
+    # 启动门禁事件订阅（ISAPI alertStream）
+    door_event_listener.start(on_verification=correlator.on_verification)
+    print("[DoorEvt] 门禁事件订阅已启动")
 
     # 启动 MQTT 客户端
     start_mqtt()
