@@ -61,6 +61,10 @@ class FaceRecognizer:
     def ready(self):
         return self._ready
 
+    def invalidate_gallery(self):
+        """样本入库后调用，使下次 match 立即重建图库（不等 30s TTL）"""
+        self._gallery_ts = 0
+
     def detect_and_embed(self, frame_bgr):
         """检测人脸并提取特征，返回 [(bbox, embedding, det_score), ...]"""
         if not self._ensure_model():

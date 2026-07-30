@@ -22,9 +22,10 @@ CAPTURE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "
 class DoorCapture:
     """DS-K1T341M 门禁设备取流 + 自动人脸抓拍"""
 
-    def __init__(self, device_config, face_recognizer=None):
+    def __init__(self, device_config, face_recognizer=None, reid_recognizer=None):
         self._cfg = device_config
         self._face_rec = face_recognizer
+        self._reid = reid_recognizer
 
         # RTSP 状态
         self._frame = None
@@ -113,7 +114,11 @@ class DoorCapture:
                 time.sleep(10)
 
     def _try_capture(self, frame):
-        """尝试从帧中抓拍人脸"""
+        """尝试从帧中抓拍人脸
+
+        命中已注册人员(≥0.55)：正脸样本 + 同框人体区域 ReID 样本自动反哺图库；
+        未命中：维持原候选人流程，等待人工注册。
+        """
         if not self._face_rec:
             return
         try:
@@ -121,6 +126,23 @@ class DoorCapture:
             for bbox, embedding, det_score in faces:
                 if det_score < 0.45:
                     continue
+
+                # 门禁机正脸质量高，命中即反哺（高分阈值防错误样本滚雪球）
+                match = self._face_rec.match(embedding)
+                if match and match[2] >= 0.55:
+                    pid = match[0]
+                    face_jpeg = self._face_rec.crop_face(frame, bbox, expand=0.4)
+                    photo_path = (person_db.save_face_photo(pid, face_jpeg)
+                                  if face_jpeg else None)
+                    if person_db.store_sample_dedup(
+                            pid, embedding, det_score=det_score,
+                            source="door_cam", photo_path=photo_path,
+                            sample_type="face"):
+                        self._face_rec.invalidate_gallery()
+                        print(f"[DoorCap] 正脸反哺: {match[1]} sim={match[2]:.2f}")
+                    self._harvest_body_reid(frame, bbox, pid)
+                    continue
+
                 # 检查是否与已有候选人重复
                 if self._is_duplicate(embedding):
                     continue
@@ -150,6 +172,34 @@ class DoorCapture:
                 print(f"[DoorCap] 抓拍人脸 score={det_score:.2f} → {fname}")
         except Exception as e:
             print(f"[DoorCap] 抓拍异常: {e}")
+
+    def _harvest_body_reid(self, frame, face_bbox, person_id):
+        """门禁机画面含部分人体时，按人脸框外扩估算人体区域反哺 ReID 图库
+
+        身份标签由同框高分人脸提供，无需门禁验证事件。
+        门禁机为子码流低分辨率且视角偏头部，裁剪太小时直接放弃。
+        """
+        if self._reid is None:
+            return
+        h, w = frame.shape[:2]
+        x1, y1, x2, y2 = [int(v) for v in face_bbox]
+        fw, fh = x2 - x1, y2 - y1
+        bx1 = max(0, x1 - int(fw * 1.2))
+        bx2 = min(w, x2 + int(fw * 1.2))
+        by1 = max(0, y1 - int(fh * 0.5))
+        by2 = min(h, y2 + int(fh * 4.5))
+        if by2 - by1 < 160 or bx2 - bx1 < 80:
+            return  # 人体占比太小，裁剪不可靠
+        emb = self._reid.embed(frame[by1:by2, bx1:bx2])
+        if emb is None:
+            return
+        # 防污染：该样本更像他人则丢弃
+        m = self._reid.match(emb)
+        if m and m[0] != person_id:
+            return
+        if person_db.store_sample_dedup(person_id, emb, det_score=0.0,
+                                        source="door_cam", sample_type="reid"):
+            print(f"[DoorCap] ReID反哺: person_id={person_id}")
 
     def _is_duplicate(self, embedding, threshold=0.55):
         """检查是否与已有候选人重复"""

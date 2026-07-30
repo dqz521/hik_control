@@ -97,10 +97,28 @@ class PersonTracker:
         self.frame_count = 0
         self.detect_interval = 1  # 全帧率（GPU 负载 11%，有余量）
 
+        # 轨迹级多帧人脸采样（跨越时 best-of-N 投票定身份，替代单帧赌博）
+        self.face_sample_interval = 5   # 每 N 个处理帧采集一次
+        self.face_sample_max = 5        # 单轨迹保留的最佳人脸 embedding 数
+
+        # 高分自举阈值：高于显示阈值(0.42)，防止错误样本滚雪球污染图库
+        self.harvest_threshold = 0.55
+
+        # ReID 身份判定阈值：高于 match 阈值(0.55)，仅用于人脸投票失败时的兜底
+        # 出门背对/低头场景人脸拿不到，ReID 靠衣着体型定身份（实测同人 0.87+）
+        self.reid_id_threshold = 0.65
+
+        # Pose 骨骼签名：弱身份特征（体型比例），第三级身份票
+        self.pose_sample_interval = 10  # 每 N 个处理帧采集一次
+        self.pose_sample_max = 5        # 单轨迹保留的签名数
+        self.pose_id_threshold = 0.90   # 弱特征用高阈值
+
+        # 融合权重（方向相关）：出门时人脸不可见概率高，ReID/Pose 权重上调
+        self.fusion_w_enter = {"face": 0.28, "reid": 0.14, "pose": 0.03}
+        self.fusion_w_exit = {"face": 0.12, "reid": 0.25, "pose": 0.08}
+
         # 事件
         self.recent_events = deque(maxlen=50)
-        # 跨越事件的人脸特征缓存 {record_id: (embedding, det_score)}，供门禁绑定积累样本
-        self._event_embeddings = {}
 
         # 坐标缩放
         self._scale_x = 1.0
@@ -210,6 +228,15 @@ class PersonTracker:
         if self.frame_count % self.detect_interval == 0:
             detections = self._detect_persons(frame)
             self._update_tracks(detections)
+
+        # 轨迹存活期间周期采集人脸样本（供跨越时投票）
+        if (original_frame is not None and self.face_recognizer is not None
+                and self.frame_count % self.face_sample_interval == 0):
+            self._collect_face_samples(original_frame)
+
+        # 轨迹存活期间周期采集 Pose 骨骼签名（第三级身份票）
+        if self.tracks and self.frame_count % self.pose_sample_interval == 3:
+            self._collect_pose_samples(frame)
 
         # 门线跨越判定
         events = self._check_crossings(h, w, original_frame)
@@ -324,7 +351,170 @@ class PersonTracker:
                     "name": None,
                     "person_id": None,
                     "reid_samples": [],       # 当前轨迹期间采集的 Re-ID embedding
+                    "face_samples": [],       # [(embedding, det_score)] 最佳人脸样本，跨越时投票
+                    "pose_samples": [],       # [(signature, quality)] Pose 骨骼签名，第三级身份票
                 }
+
+    def _head_region(self, track, original_frame):
+        """从原分辨率帧裁出人体框上部 35% 的人脸搜索区"""
+        x, y, bw, bh = track["bbox"]
+        sx, sy = self._scale_x, self._scale_y
+        ox1 = int(x * sx)
+        oy1 = int(y * sy)
+        ox2 = int((x + bw) * sx)
+        oy2 = int((y + bh) * sy)
+        sh, sw = original_frame.shape[:2]
+        head_h = int((oy2 - oy1) * 0.35)
+        return original_frame[
+            max(0, oy1 - 10):min(sh, oy1 + head_h),
+            max(0, ox1):min(sw, ox2)
+        ]
+
+    def _collect_face_samples(self, original_frame):
+        """轨迹存活期间周期性采集人脸 embedding（best-of-N 投票用）
+
+        人在走向门的过程中正脸机会远多于跨越瞬间，提前缓存最佳 K 个样本。
+        """
+        for tid, track in list(self.tracks.items()):
+            region = self._head_region(track, original_frame)
+            if region.size == 0:
+                continue
+            try:
+                detections = self.face_recognizer.detect_and_embed(region)
+            except Exception:
+                continue
+            if not detections:
+                continue
+            _, emb, det = max(detections, key=lambda d: d[2])
+            if det < 0.3:
+                continue
+            buf = track["face_samples"]
+            # 与已有样本几乎相同则跳过（连续帧重复）
+            if any(float(np.dot(old, emb)) >= 0.995 for old, _ in buf):
+                continue
+            buf.append((emb, det))
+            # 只保留 det_score 最高的 K 个
+            buf.sort(key=lambda t: t[1], reverse=True)
+            del buf[self.face_sample_max:]
+
+    # ============================================================
+    # Pose 骨骼签名（体型比例弱身份特征）
+    # ============================================================
+    @staticmethod
+    def _pose_signature(xy, conf):
+        """从 COCO 17 关键点提取尺度不变的体型比例签名（5 维，L2 归一化）
+
+        特征：肩宽/躯干、胯宽/躯干、腿长/躯干、臂长/躯干、全身跨度/躯干。
+        同一人在同方向行走时稳定；正/背面视角差异大，仅作弱身份票。
+        """
+        def ok(i):
+            return conf[i] > 0.4
+
+        def dist(a, b):
+            return float(np.hypot(xy[a][0] - xy[b][0], xy[a][1] - xy[b][1]))
+
+        if not (ok(5) and ok(6) and ok(11) and ok(12)):
+            return None, 0
+        sho_mid = ((xy[5][0] + xy[6][0]) / 2, (xy[5][1] + xy[6][1]) / 2)
+        hip_mid = ((xy[11][0] + xy[12][0]) / 2, (xy[11][1] + xy[12][1]) / 2)
+        torso = float(np.hypot(sho_mid[0] - hip_mid[0], sho_mid[1] - hip_mid[1]))
+        if torso < 30:  # 人太小（太远），比例不可靠
+            return None, 0
+
+        feats = [dist(5, 6) / torso, dist(11, 12) / torso]
+        legs = [(dist(h, k) + dist(k, a)) / torso
+                for h, k, a in ((11, 13, 15), (12, 14, 16))
+                if ok(h) and ok(k) and ok(a)]
+        if not legs:
+            return None, 0
+        feats.append(sum(legs) / len(legs))
+        arms = [(dist(s, e) + dist(e, w)) / torso
+                for s, e, w in ((5, 7, 9), (6, 8, 10))
+                if ok(s) and ok(e) and ok(w)]
+        feats.append(sum(arms) / len(arms) if arms else 0.0)
+        ys = [xy[i][1] for i in range(17) if conf[i] > 0.4]
+        feats.append((max(ys) - min(ys)) / torso)
+
+        v = np.array(feats, dtype=np.float32)
+        n = float(np.linalg.norm(v))
+        if n == 0:
+            return None, 0
+        quality = sum(1 for c in conf if c > 0.4)
+        return v / n, quality
+
+    def _collect_pose_samples(self, frame):
+        """轨迹存活期间周期性采集 Pose 签名（按检测框中心关联到轨迹）"""
+        if not self._ensure_yolo_pose():
+            return
+        try:
+            results = self._yolo_pose(frame, conf=0.4, verbose=False)
+        except Exception:
+            return
+        for r in results:
+            if r.keypoints is None or r.boxes is None:
+                continue
+            for kps, pbox in zip(r.keypoints, r.boxes.xyxy.tolist()):
+                conf = kps.conf[0].tolist() if kps.conf is not None else [0] * 17
+                xy = kps.xy[0].tolist()
+                vec, quality = self._pose_signature(xy, conf)
+                if vec is None:
+                    continue
+                # 关联：pose 框中心找最近轨迹质心
+                pcx = (pbox[0] + pbox[2]) / 2
+                pcy = (pbox[1] + pbox[3]) / 2
+                best_tid, best_dist = None, self._max_dist
+                for tid, track in self.tracks.items():
+                    tcx, tcy = track["centroid"]
+                    d = float(np.hypot(pcx - tcx, pcy - tcy))
+                    if d < best_dist:
+                        best_tid, best_dist = tid, d
+                if best_tid is None:
+                    continue
+                buf = self.tracks[best_tid]["pose_samples"]
+                if any(float(np.dot(old, vec)) >= 0.995 for old, _ in buf):
+                    continue
+                buf.append((vec, quality))
+                buf.sort(key=lambda t: t[1], reverse=True)
+                del buf[self.pose_sample_max:]
+
+    def _pose_gallery(self):
+        """Pose 签名图库（face_samples 中 sample_type='pose'）"""
+        gallery = []
+        for r in person_db.get_all_face_samples("pose"):
+            v = np.frombuffer(r["embedding"], dtype=np.float32)
+            if v.size:
+                gallery.append((r["person_id"], r["name"], v))
+        return gallery
+
+    @staticmethod
+    def _pose_match(vec, gallery):
+        """返回 (person_id, name, sim) 或 None"""
+        best = None
+        for pid, name, v in gallery:
+            if v.size != vec.size:
+                continue
+            s = float(np.dot(vec, v))
+            if best is None or s > best[2]:
+                best = (pid, name, s)
+        return best
+
+    def _track_pose_max_sim(self, track_id, person_id):
+        """当前轨迹 Pose 签名与目标 person_id 的最大相似度（融合分用）"""
+        if person_id is None:
+            return 0.0
+        track = self.tracks.get(track_id)
+        if not track or not track.get("pose_samples"):
+            return 0.0
+        gallery = [(pid, n, v) for pid, n, v in self._pose_gallery()
+                   if pid == person_id]
+        if not gallery:
+            return 0.0
+        best = 0.0
+        for vec, _ in track["pose_samples"][-5:]:
+            m = self._pose_match(vec, gallery)
+            if m and m[2] > best:
+                best = m[2]
+        return best
 
     def _check_crossings(self, frame_h, frame_w, original_frame=None):
         """门线跨越判定：稳定侧状态机 + middle 迟滞 + 连续帧确认 + 冷却防抖
@@ -390,7 +580,7 @@ class PersonTracker:
         return events
 
     def _create_event(self, tid, track, direction, original_frame=None):
-        """创建进出事件，尝试人脸识别确认身份"""
+        """创建进出事件：轨迹期缓存人脸 + 跨越瞬间补采 → best-of-N 投票定身份"""
         now = datetime.now()
 
         person_name = f"人员#{tid}"
@@ -404,35 +594,18 @@ class PersonTracker:
         face_score = 0.0
         reid_score = 0.0
 
-        # 人脸识别
+        # 候选 embedding：轨迹存活期缓存的最佳样本
+        candidates = list(track.get("face_samples", []))
+
+        # 跨越瞬间再补一次实时检测（同时保存人脸截图）
         if original_frame is not None and self.face_recognizer is not None:
             try:
-                x, y, bw, bh = track["bbox"]
-                sx, sy = self._scale_x, self._scale_y
-                ox1 = int(x * sx)
-                oy1 = int(y * sy)
-                ox2 = int((x + bw) * sx)
-                oy2 = int((y + bh) * sy)
-                sh, sw = original_frame.shape[:2]
-                # 人体框上部 35% 作为人脸搜索区
-                head_h = int((oy2 - oy1) * 0.35)
-                face_region = original_frame[
-                    max(0, oy1 - 10):min(sh, oy1 + head_h),
-                    max(0, ox1):min(sw, ox2)
-                ]
+                face_region = self._head_region(track, original_frame)
                 if face_region.size > 0:
                     detections = self.face_recognizer.detect_and_embed(face_region)
                     if detections:
                         bbox, embedding, det_score = max(detections, key=lambda d: d[2])
-                        best_embedding = embedding
-                        best_det = det_score
-                        m = self.face_recognizer.match(embedding)
-                        if m:
-                            person_id, person_name, sim = m
-                            is_stranger = 0
-                            confidence = sim
-                            face_score = sim
-                            identity_source = "face"
+                        candidates.append((embedding, det_score))
                         # 保存人脸截图
                         face_jpeg = self.face_recognizer.crop_face(face_region, bbox)
                         if face_jpeg:
@@ -446,6 +619,73 @@ class PersonTracker:
                             face_photo_path = f"data/faces/{fname}"
             except Exception as e:
                 print(f"[Tracker] 人脸识别异常: {e}")
+
+        # best-of-N 投票：票数优先，平票比最高相似度
+        if candidates and self.face_recognizer is not None:
+            votes = {}  # person_id -> [(sim, name), ...]
+            for emb, det in candidates:
+                if det > best_det:
+                    best_embedding = emb
+                    best_det = det
+                try:
+                    m = self.face_recognizer.match(emb)
+                except Exception:
+                    continue
+                if m:
+                    pid, pname, sim = m
+                    votes.setdefault(pid, []).append((sim, pname))
+            if votes:
+                win_pid = max(votes, key=lambda p: (
+                    len(votes[p]), max(s for s, _ in votes[p])))
+                person_id = win_pid
+                person_name = votes[win_pid][0][1]
+                face_score = max(s for s, _ in votes[win_pid])
+                is_stranger = 0
+                confidence = face_score
+                identity_source = "face"
+
+        # ReID 身份投票：人脸失败时兜底（出门背对/低头场景，靠衣着体型）
+        reid_id_score = 0.0
+        if person_id is None and self.reid_recognizer is not None:
+            reid_votes = {}  # person_id -> [(sim, name), ...]
+            for emb in self.get_reid_samples(tid)[-10:]:
+                try:
+                    m = self.reid_recognizer.match(emb)
+                except Exception:
+                    continue
+                if m and m[2] >= self.reid_id_threshold:
+                    reid_votes.setdefault(m[0], []).append((m[2], m[1]))
+            if reid_votes:
+                win_pid = max(reid_votes, key=lambda p: (
+                    len(reid_votes[p]), max(s for s, _ in reid_votes[p])))
+                person_id = win_pid
+                person_name = reid_votes[win_pid][0][1]
+                reid_id_score = max(s for s, _ in reid_votes[win_pid])
+                is_stranger = 0
+                confidence = reid_id_score
+                identity_source = "reid"
+                print(f"[Tracker] Track#{tid} ReID定身份: {person_name} sim={reid_id_score:.2f}")
+
+        # Pose 骨骼签名投票：第三级弱身份票（face/reid 都失败时，靠体型比例）
+        pose_id_score = 0.0
+        if person_id is None and track.get("pose_samples"):
+            pose_gallery = self._pose_gallery()
+            if pose_gallery:
+                pose_votes = {}
+                for vec, _ in track["pose_samples"]:
+                    m = self._pose_match(vec, pose_gallery)
+                    if m and m[2] >= self.pose_id_threshold:
+                        pose_votes.setdefault(m[0], []).append((m[2], m[1]))
+                if pose_votes:
+                    win_pid = max(pose_votes, key=lambda p: (
+                        len(pose_votes[p]), max(s for s, _ in pose_votes[p])))
+                    person_id = win_pid
+                    person_name = pose_votes[win_pid][0][1]
+                    pose_id_score = max(s for s, _ in pose_votes[win_pid])
+                    is_stranger = 0
+                    confidence = pose_id_score
+                    identity_source = "pose"
+                    print(f"[Tracker] Track#{tid} Pose定身份: {person_name} sim={pose_id_score:.2f}")
 
         track["name"] = person_name
         track["person_id"] = person_id
@@ -465,23 +705,34 @@ class PersonTracker:
             else:
                 person_db.upsert_daily_personnel_exit()
 
-            # 缓存跨越事件的人脸特征（供门禁验证绑定后积累样本）
-            if best_embedding is not None:
-                self._event_embeddings[record_id] = (best_embedding, best_det)
-                if len(self._event_embeddings) > 100:
-                    self._event_embeddings.pop(next(iter(self._event_embeddings)))
             track["identity_source"] = identity_source
             track["identity_score"] = round(float(confidence), 3)
             reid_score = self._track_reid_max_sim(tid, person_id)
-            door_score = 0.0  # 视觉跨越事件不直接带门禁分数；门禁绑定后由 Correlator 覆盖
+            pose_score = self._track_pose_max_sim(tid, person_id)
+            door_score = 0.0  # 门禁窗口绑定已停用，door 分量恒为 0
+            w = self.fusion_w_exit if direction == "exit" else self.fusion_w_enter
             fusion = {
                 "door": round(door_score, 3),
                 "face": round(face_score, 3),
                 "reid": round(reid_score, 3),
-                "score": round(door_score * 0.55 + min(face_score, 1.0) * 0.30 + max(reid_score, 0.0) * 0.15, 3),
+                "pose": round(pose_score, 3),
+                "score": round(door_score * 0.55 + min(face_score, 1.0) * w["face"]
+                               + max(reid_score, 0.0) * w["reid"]
+                               + max(pose_score, 0.0) * w["pose"], 3),
                 "source": identity_source,
             }
             track["fusion"] = fusion
+
+            # 高分自举：人脸确认存人脸+ReID+Pose；ReID确认存ReID+Pose；Pose确认不反哺（太弱）
+            face_confirmed = (identity_source == "face"
+                              and face_score >= self.harvest_threshold)
+            reid_confirmed = (identity_source == "reid"
+                              and reid_id_score >= self.reid_id_threshold)
+            if person_id is not None and (face_confirmed or reid_confirmed):
+                self._harvest_track_samples(
+                    person_id, tid,
+                    best_embedding if face_confirmed else None,
+                    best_det, face_photo_path)
 
             return {
                 "id": record_id,
@@ -499,6 +750,48 @@ class PersonTracker:
         except Exception as e:
             print(f"[Tracker] 事件写入失败: {e}")
             return None
+
+    def _harvest_track_samples(self, person_id, tid, face_emb, face_det, photo_path):
+        """跨越事件身份确认后，立即把人脸 + ReID + Pose 签名写入图库（替代原门禁绑定自举）"""
+        try:
+            if face_emb is not None:
+                if person_db.store_sample_dedup(
+                        person_id, face_emb, det_score=face_det,
+                        source="auto_cross", photo_path=photo_path,
+                        sample_type="face"):
+                    if self.face_recognizer:
+                        self.face_recognizer.invalidate_gallery()
+                    print(f"[Tracker] 自举人脸样本: person_id={person_id} det={face_det:.2f}")
+            if self.reid_recognizer is not None:
+                added = 0
+                for emb in self.get_reid_samples(tid)[-10:]:
+                    # 防污染：该样本更像他人则丢弃
+                    m = self.reid_recognizer.match(emb)
+                    if m and m[0] != person_id:
+                        continue
+                    if person_db.store_sample_dedup(
+                            person_id, emb, det_score=0.0,
+                            source="auto_cross", sample_type="reid"):
+                        added += 1
+                    if added >= 5:
+                        break
+                if added:
+                    print(f"[Tracker] 自举ReID样本: person_id={person_id} +{added}")
+            # Pose 签名：弱特征，身份已被 face/reid 确认时顺带入库
+            track = self.tracks.get(tid)
+            if track and track.get("pose_samples"):
+                added = 0
+                for vec, quality in track["pose_samples"]:
+                    if person_db.store_sample_dedup(
+                            person_id, vec, det_score=quality / 17.0,
+                            source="auto_cross", sample_type="pose"):
+                        added += 1
+                    if added >= 3:
+                        break
+                if added:
+                    print(f"[Tracker] 自举Pose签名: person_id={person_id} +{added}")
+        except Exception as e:
+            print(f"[Tracker] 样本自举异常: {e}")
 
     def _cleanup_tracks(self):
         now = time.time()
@@ -1016,10 +1309,6 @@ class PersonTracker:
                 if match[2] > best:
                     best = float(match[2])
         return best
-
-    def pop_event_embedding(self, record_id):
-        """取出跨越事件缓存的人脸特征（门禁绑定积累样本用），取后删除"""
-        return self._event_embeddings.pop(record_id, None)
 
     def get_reid_samples(self, track_id):
         """获取当前轨迹期间采集的 Re-ID embedding。"""

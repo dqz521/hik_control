@@ -1,735 +1,369 @@
-# 海康威视智能门禁控制系统 v4.4
+# 海康威视智能门禁控制系统 (hik_control)
 
-**YOLO 人体 + InsightFace 人脸 + YOLO11 关节 — 三路并行识别 | GPU 加速 | RTX 4060 Ti**
+## 1. 项目概览
 
-基于 **Angular 17 + Python Flask + YOLOv8n + YOLO11n-pose + InsightFace**，集成 **玻璃门视觉检测、YOLO 人体追踪门线跨越（稳定侧状态机）、YOLO11 17关节人体骨骼姿态、InsightFace 人脸识别、DS-K1T341M 门禁取流与人员同步**。
+`hik_control` 是面向单入口门禁的视觉识别与门禁控制系统。系统用摄像头主码流做玻璃门状态检测、人体追踪、门线跨越判定、人脸/ReID 识别，同时轮询海康 DS-K1T341M 门禁设备的验证事件，把**门禁身份**与**视觉跨越轨迹**关联绑定，实现自举式身份标注。
 
-> **v4.4 (2026-07-30):** [Bugfix+Feature] 跨越判定重写为**稳定侧状态机**——修复人经过 middle 迟滞带时 `prev_zone` 被覆盖导致跨越事件被吞的问题（zone 计数变但无事件）；支持同一轨迹反复跨越（进后再出正常记两条）；连续 2 帧确认 + 1s 冷却防抖。新增**今日人员统计卡**（`/api/personnel/daily-stats` + `personnel_update` WebSocket 即时刷新）。门线**上端缩短 40%**（起点 0.52w）且 `_point_zone` 增加 **x 范围检查**，线外区域返回 `off` 不参与判定——绘制与判定完全一致。middle 迟滞带 ±10% → **±5%**。
->
-> v4.3: 修复跨越事件被 `visual_detected` 门状态拦截的问题，`_create_event` 不再检查门视觉状态。
->
-> v4.2: GPU 加速全部模型（YOLO + 骨骼 + 人脸），主码流高分辨率推理，实时识别卡（人脸+姓名+姿态+进出推测），四画面可点击放大 Debug，门状态 1s 实时同步，注册下拉选人，候选人 4×4 网格，文字缩放 200%-400%。
->
-> v4.1: 主码流，YOLO11n-pose 骨骼，四画面合一 Debug，实时识别卡，注册下拉选人，候选人 4×4。
->
-> v4.0: YOLOv8n 替代 HOG，InsightFace 人脸识别，门禁取流自动抓拍，设备人员同步，人脸库管理。
+- **后端**：Python / Flask / Flask-SocketIO / OpenCV / SQLite，端口 **10110**
+- **前端**：Angular 17 / TypeScript / RxJS / socket.io-client，Hash 路由
+- **人体检测**：YOLOv8n（仅 person 类）
+- **姿态检测**：YOLO11n-pose（COCO 17 关键点）
+- **人脸识别**：InsightFace `buffalo_l`（SCRFD + ArcFace，512 维特征）
+- **行人 ReID**：OSNet x0.5（torchreid）
+- **设备**：摄像头 DS-2CD1345V2（RTSP）、门禁 DS-K1T341M（RTSP + ISAPI）
+- **数据库**：`backend/data/door_events.db`、`backend/data/personnel.db`
+
+> 安全提示：设备 IP/账号/密码目前硬编码在 `backend/app.py` 的配置字典中，生产部署前应改为环境变量。
 
 ---
 
-## 🧬 多路识别架构
+## 2. 系统架构
 
-```
-主码流 RTSP (Channel 101, 高分辨率)
+```text
+摄像头 DS-2CD1345V2 (RTSP 主码流)
         │
-        ├──→ YOLOv8n (GPU: cuda) ──→ 人体包围框 + 质心追踪 → 稳定侧状态机 → 门线跨越 → 进出事件
-        │
-        ├──→ YOLO11n-pose (GPU: cuda) ──→ 17关键点骨骼 → 姿态描述(站立/行走/举手/蹲下)
-        │
-        └──→ InsightFace (GPU: CUDA) ──→ SCRFD人脸检测 → ArcFace 512维特征 → 余弦匹配
-                                                                    │
-                                                          ┌────────┴────────┐
-                                                    匹配成功 (≥0.42)    匹配失败
-                                                      已注册人员         陌生人
+        ▼
+app.py / rtsp_capture_loop()          ← 主视频循环线程
+  ├─ GlassDoorDetector.detect()        门状态 3 ROI + 七项评分
+  ├─ PersonTracker.process_frame()     YOLO 检测→质心追踪→门线状态机→跨越事件
+  ├─ PersonTracker.collect_reid_samples()  逐帧采集 OSNet 外观特征
+  ├─ correlator.collect_reid_samples() + tick()  推进验证会话
+  ├─ person_tracker.run_live_detection()     实时人脸+姿态（每15帧一次）
+  └─ 编码主帧 / Debug 帧（懒加载）→ MJPEG + Socket.IO 推送
+
+门禁 DS-K1T341M
+  ├─ DoorCapture          RTSP 取流 + 5s 自动抓拍 + 正脸/ReID 自动反哺 + ISAPI 人员拉取
+  └─ DoorEventPoller      每 2s 轮询 AcsEvent (curl 子进程)
+        └─ VerificationCorrelator (v4.5 降级)
+             ├─ 验证事件仅记录（考勤日志）
+             └─ 即时触发门禁机正脸采样入库（不再做 20s 窗口绑定）
+
+Angular 前端（Flask 托管 dist/browser）
+  /             DoorControlComponent   监控面板
+  /door-stream  DoorStreamComponent    门禁取流与抓拍注册
+  /faces        FaceManagementComponent 人员与人脸管理
+  /logs         LogViewerComponent     后端日志
 ```
 
-| 模型 | 任务 | 设备 | 尺寸 | 频率 | 显存 |
-|------|------|------|------|------|------|
-| YOLOv8n | 人体检测 | cuda:0 | 960×540 | **全帧率**（detect_interval=1） | ~278 MiB |
-| YOLO11n-pose | 17关节骨骼 | cuda:0 | 960×540 | Debug/实时识别时 | 共享 |
-| InsightFace SCRFD+ArcFace | 人脸检测+识别 | CUDAExecProvider | 320×320 | 跨越触发+实时识别 | ~550 MiB |
-| GlassDoorDetector | 门视觉状态 | CPU (OpenCV) | 原图 | 每处理帧 | — |
-| **合计** | | | | | **~824 MiB** |
+### 2.1 启动流程（`app.py` `__main__`）
 
-三路并行融合 → 前端实时识别卡（人脸照片 + 姓名 + 姿态 + 进出推测）+ 四画面 Debug。
-
----
-
-## 🏗️ 系统架构
-
-```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                    Angular 17 前端 (Flask 托管静态文件)                       │
-│                                                                             │
-│  ┌──────────────────┐  ┌──────────────────┐  ┌──────────────────────────┐  │
-│  │ 监控面板 /        │  │ 门禁取流          │  │ 人脸管理 /faces          │  │
-│  │ MJPEG + HUD×4.0  │  │ /door-stream     │  │ 人员卡片 + 上传/捕获     │  │
-│  │ 门状态卡 + 识别卡 │  │ DS-K1T341M 实时流 │  │ 人脸注册 + 补提特征     │  │
-│  │ 今日人员统计卡    │  │ 抓拍候选4×4网格   │  │ 设备同步 + 下拉选人     │  │
-│  │ 四画面Debug(可点击)│  │ 注册下拉选人      │  │                          │  │
-│  │ 开门按钮(内嵌状态卡)│  │                  │  │                          │  │
-│  └────────┬─────────┘  └────────┬─────────┘  └────────────┬─────────────┘  │
-│           │ HTTP + WebSocket     │ HTTP REST                │ HTTP REST      │
-└───────────┼──────────────────────┼──────────────────────────┼───────────────┘
-            ▼                      ▼                          ▼
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                    Python Flask 后端 (:10110)                                │
-│                                                                             │
-│  RTSP 主循环 (主码流 Channels/101, 跳帧 1/2 → 12.5fps 处理):                │
-│  ┌─ cap.read() 每帧解码 (H.264 主码流)                                     │
-│  ├─ 每处理帧:                                                             │
-│  │   ├─ GlassDoorDetector.detect() → 7项评分 + 门状态                      │
-│  │   ├─ person_tracker.door_state 注入门状态                              │
-│  │   ├─ PersonTracker (YOLOv8n GPU 960×540, 全帧率)                        │
-│  │   │   ├─ YOLO 人体检测 (conf≥0.4)                                      │
-│  │   │   ├─ 质心追踪 (dist<150px, timeout=2s)                              │
-│  │   │   ├─ 稳定侧状态机跨越判定 (side/pending/cooldown)                   │
-│  │   │   └─ 跨越触发 → InsightFace (GPU CUDA) → 身份确认 → DB + WS推送    │
-│  │   ├─ 实时识别 (每15原始帧): 人脸+姿态+进出推测                          │
-│  │   ├─ overlay_bodies() → 彩色人体框 + 渐隐轨迹                           │
-│  │   ├─ overlay_hud() → 时间戳+HUD(×4.0)                                   │
-│  │   └─ JPEG encode (q=70)                                                 │
-│  ├─ 懒调试帧 (仅 debug_viewers>0): 四画面 2×2 可按需切换单面板             │
-│  │   ├─ 左上: 门线着色 + ROI(门缝/门扇) + 轨迹 + 参数(×2.0文字)           │
-│  │   ├─ 右上: InsightFace 人脸框 + 姓名 + 相似度(×2.0)                    │
-│  │   ├─ 左下: 暗化画面 + YOLO框 + 彩色轨迹(×2.0)                          │
-│  │   └─ 右下: YOLO11-pose 骨骼 + 门线内外计数 + 跨越事件(×2.0)            │
-│  │                                                                          │
-│  ├─ DoorCapture (DS-K1T341M RTSP 1280×720)                                 │
-│  │   ├─ 每5s 自动人脸抓拍 (det_score≥0.45, 去重sim>0.55)                   │
-│  │   └─ ISAPI 人员拉取 (分页10条/页)                                       │
-│  │                                                                          │
-│  ├─ FaceRecognizer (InsightFace buffalo_l, GPU CUDA)                        │
-│  │   ├─ SCRFD 人脸检测 (320×320, thresh=0.3)                               │
-│  │   ├─ ArcFace 特征提取 (512维)                                           │
-│  │   └─ 余弦匹配 (threshold=0.42, 库30s刷新)                               │
-│  │                                                                          │
-│  ├─ MQTT 发布 (5s) → test.mosquitto.org                                    │
-│  └─ SQLite (door_events.db + personnel.db)                                  │
-└─────────────────────────────────────────────────────────────────────────────┘
-              │                    │                    │
-              ▼                    ▼                    ▼
-┌──────────────────┐  ┌───────────────────┐  ┌──────────────────┐
-│ 摄像头            │  │ 门禁 DS-K1T341M   │  │ MQTT Broker      │
-│ DS-2CD1345V2     │  │ 192.168.1.110     │  │ test.mosquitto   │
-│ 192.168.0.15     │  │ ISAPI Digest      │  │                  │
-│ H.264 1440p      │  │ RTSP + 人员 + 控制 │  │ 状态 5s          │
-└──────────────────┘  └───────────────────┘  └──────────────────┘
+```text
+db.init_db() → person_db.init_person_db() → hik_check_connection()
+→ start_rtsp_capture()          主摄像头线程
+→ door_capture.start()          门禁取流线程
+→ door_event_poller.start()     验证轮询线程 (回调 correlator.on_verification)
+→ start_mqtt()                  MQTT 状态发布线程
+→ socketio.run(app, 0.0.0.0:10110)
 ```
 
----
-
-## 📂 项目结构
-
-```
-hik_control/
-├── backend/
-│   ├── app.py                 # Flask 主服务 (~1300行): RTSP主码流循环 + 46个API + 静态托管 + MQTT
-│   ├── door_detector.py       # 玻璃门检测 (493行): 3旋转ROI, 7项评分, 白天/夜晚公式
-│   ├── person_tracker.py      # YOLO追踪 (~900行): YOLOv8n人体 + 稳定侧状态机跨越 + YOLO11n-pose骨骼 + 质心追踪 + 彩色轨迹 + 四画面Debug + 实时识别
-│   ├── face_recognizer.py     # InsightFace (180行): SCRFD检测 + ArcFace特征 + 余弦匹配
-│   ├── door_capture.py        # 门禁取流 (325行): DS-K1T341M RTSP + 自动抓拍 + ISAPI人员拉取
-│   ├── db.py                  # 门事件SQLite (235行): door_events + door_daily_stats
-│   ├── person_db.py           # 人员SQLite (~430行): known_persons + access_records + daily_personnel + 人脸特征
-│   └── requirements.txt
-│
-├── frontend/src/app/
-│   ├── app.component.ts       # 导航: 监控面板 | 门禁取流 | 人脸管理
-│   ├── app.module.ts          # 路由 (hash): / → /door-stream → /faces
-│   ├── components/
-│   │   ├── door-control/      # 视频+门控+实时识别卡+今日人员统计卡+四画面Debug
-│   │   ├── door-stream/       # 门禁设备流+抓拍候选4×4网格+注册下拉选人+设备人员拉取同步
-│   │   └── face-management/   # 人员卡片+上传/捕获人脸+补提特征+注册状态
-│   └── services/
-│       ├── door.service.ts    # 门禁REST + WebSocket + 实时识别API + 今日人员统计API
-│       ├── door-stream.service.ts  # 门禁取流REST
-│       └── face.service.ts    # 人脸管理REST
-│
-└── deploy/
-    ├── deploy_ct202.py        # 一键部署到LXC容器202
-    ├── sync_ct202.py          # 快速同步更新（后端py + 前端dist + 重启）
-    ├── restart_ct202.py       # 重启服务并验证
-    ├── check_dep.py           # 远程状态检查（health/CPU/GPU/人员统计/追踪/跨越）
-    ├── setup_model.py         # InsightFace模型下载安装
-    └── pve_cpu.py             # PVE VM CPU调整
-```
-
----
-
-## 🧠 视频处理流水线
-
-```
-RTSP H.264 主码流 (Channels/101, 2560×1440 25fps)
-  │
-  │  cap.read() ← 每帧解码
-  │
-  ├─ 帧 1: continue（跳帧 1/2，12.5fps 处理）
-  │
-  └─ 帧 2: 全量处理 ↓
-       ├─ GlassDoorDetector.detect()
-       │    3旋转ROI: center_gap(10°), left_door(31°), right_door(33°)
-       │    7项: seam, panel, motion, diff, variance, edge, night
-       │    白天: (1-seam)×.35 + panel×.25 + mot×.10 + diff×.10 + var×.05 + (1-edge)×.15
-       │    夜晚: (1-seam)×.45 + (1-edge_n)×.40 + mot×.05 + diff×.05 + var×.05
-       │    阈值: 0.45, 10帧平滑
-       │
-       ├─ PersonTracker.process_frame (960×540 高分辨率推理)
-       │    YOLOv8n: classes=[0], conf≥0.4, 全帧率 (detect_interval=1)
-       │    质心追踪: dist<150px, timeout=2s, path=60帧
-       │    ┌──────────────── 稳定侧状态机跨越判定 ────────────────┐
-       │    │ _point_zone: outside/inside/middle(±5%帧高)/off(线外)│
-       │    │ middle/off: 不改变稳定侧，仅过渡                    │
-       │    │ 首次到稳定侧: 记基线 side，不产生事件               │
-       │    │ 同侧移动: 清除待确认状态                            │
-       │    │ 到达对侧: 连续2帧确认 → 冷却1s检查 → 记跨越         │
-       │    │ 方向: →inside=enter, →outside=exit                  │
-       │    │ 同一轨迹可反复跨越（无锁存）                        │
-       │    └─────────────────────────────────────────────────────┘
-       │    跨越时: 人体框上部35% → InsightFace识别 → 身份确认
-       │           → access_records + daily_personnel → WS推送
-       │
-       ├─ 实时识别 (每15原始帧, run_live_detection)
-       │    InsightFace 人脸 → 姓名+相似度+人脸裁剪
-       │    YOLO11n-pose → 17关键点 → 姿态描述(站立/行走/举手/蹲下)
-       │    最活跃轨迹 → 进出推测(enter/exit/门外/门内/穿越中)
-       │
-       ├─ overlay_bodies() → 彩色人体框 + 渐隐轨迹 + 质心 + 方向箭头
-       ├─ overlay_hud() → 时间戳 + AI状态 + 开门次数 + 在内人数
-       ├─ JPEG encode (q=70) → rtsp_frame
-       │
-       └─ [if debug_viewers > 0]: 四画面合一 2×2 (generate_combined_debug_frame)
-            ├─ 左上: 门线区域着色 + ROI旋转框 + 轨迹 + 参数面板
-            ├─ 右上: InsightFace人脸框 + 身份标签 + 相似度 + 模型状态
-            ├─ 左下: 暗化实际画面 + YOLO框 + 彩色渐隐轨迹 + 质心光环
-            └─ 右下: YOLO11-pose 骨骼 + 门线内外计数 + 最近3条跨越事件
-```
-
----
-
-## 🔑 关键变量与配置
-
-### app.py 全局配置
+### 2.2 全局单例与依赖注入（`app.py` 模块级）
 
 ```python
-CAMERA_CONFIG = {
-    "ip": "192.168.0.15",          # 摄像头 IP
-    "rtsp_main": "rtsp://...@192.168.0.15:554/Streaming/Channels/101",  # 主码流（高码率推理）
-    "rtsp_sub": "rtsp://...@192.168.0.15:554/Streaming/Channels/102",   # 子码流（备用）
-}
-
-DOOR_DEVICE_CONFIG = {
-    "ip": "192.168.1.110",         # 门禁设备 IP
-    "username": "admin",
-    "password": "asdASD321",
-    "model": "DS-K1T341M",
-}
-
-MQTT_CONFIG = {
-    "broker": "test.mosquitto.org",
-    "publish_interval": 5,         # 秒
-}
-```
-
-### 核心全局对象
-
-| 对象 | 类型 | 说明 |
-|------|------|------|
-| `door_detector` | `GlassDoorDetector` | 玻璃门视觉检测器 |
-| `person_tracker` | `PersonTracker` | YOLO人体追踪 + 稳定侧状态机跨越判定 |
-| `face_recognizer` | `FaceRecognizer` | InsightFace 人脸识别（注入到 tracker） |
-| `door_capture` | `DoorCapture` | 门禁设备取流 + 自动抓拍 |
-| `door_state` | `dict` | 门状态 + 7项评分（同时注入 person_tracker.door_state） |
-| `rtsp_frame` | `bytes` | 最新主帧 JPEG |
-| `rtsp_debug_frame` | `bytes` | 四画面合一调试帧 |
-| `debug_viewers` | `int` | 调试流活跃观众数（0时不生成调试帧） |
-
-### PersonTracker 关键参数
-
-| 参数 | 值 | 说明 |
-|------|-----|------|
-| YOLO model | `yolov8n.pt` | 6.2MB, GPU 推理 |
-| YOLO conf | `0.4` | 检测置信度阈值 |
-| YOLO classes | `[0]` | 仅检测 person |
-| detect_interval | `1` | **全帧率检测**（GPU 负载有余量） |
-| door_line_ratio | `0.234` | 门线Y位置（帧高度比例） |
-| door_line_angle | `45°` | 门线旋转角度 |
-| _line_start_x_ratio | `0.52` | 门线起点（**上端缩短40% Y跨度**：0.20w + 0.4×0.80w） |
-| cross_zone_margin | `0.05` | middle 迟滞带半宽（帧高比例，±5%） |
-| cross_confirm_frames | `2` | 跨越确认：新侧需连续出现的帧数 |
-| cross_cooldown | `1.0s` | 同一轨迹两次跨越事件的最小间隔 |
-| track_timeout | `2.0s` | 轨迹超时 |
-| max_dist | `150px` | 质心匹配距离 |
-| palette | 10色 | 橙/绿/蓝/黄/品红/青/浅橙/紫/薄荷/天蓝 |
-
-### 门线几何与区域判定（_point_zone）
-
-```
-x < 0.52w ────────────→ off（线外区域，不参与跨越判定）
-x ≥ 0.52w:
-  cy < line_y - 5%h  ──→ outside（门外）
-  |cy - line_y| ≤ 5%h ──→ middle（迟滞带，过渡区）
-  cy > line_y + 5%h  ──→ inside（门内）
-```
-
-**绘制与判定完全一致**：黄线画到哪，跨越判定就管到哪。
-
-### 跨越状态机（track 字段）
-
-| 字段 | 说明 |
-|------|------|
-| `zone` | 当前帧区域：outside/inside/middle/off（每帧更新，供显示） |
-| `side` | 稳定侧：仅 outside/inside，middle/off 不覆盖（跨越判定基准） |
-| `pending_side` / `pending_count` | 待确认的新侧 + 已连续帧数（≥2 帧才确认） |
-| `last_event_ts` | 上次跨越事件时间（1s 冷却防抖，冷却中也更新 side 防卡死） |
-| `direction` | 最近跨越方向：enter/exit |
-| `path` | 质心轨迹（deque, maxlen=60） |
-
-> v4.4 起废弃 `crossed` 一次性锁存与 `prev_zone` 直接跳变判定（人经过 middle 带时 prev_zone 被覆盖导致事件被吞）。
-
-### YOLO11n-pose 骨骼参数
-
-| 参数 | 值 | 说明 |
-|------|-----|------|
-| model | `yolo11n-pose.pt` | ~6MB, 17个COCO关键点 |
-| pose conf | `0.4` | 检测置信度阈值 |
-| 关键点阈值 | `0.3` | 单个关键点可见判定 |
-| 骨骼分组 | 头/臂/躯干/腿 | 橙/绿/蓝/品红 四色连线 |
-| 姿态描述 | 站立/行走/举手/蹲下/部分可见 | 基于关键点几何推断 |
-| 触发时机 | Debug面板 + 实时识别 | run_live_detection 每15原始帧 |
-
-### 实时识别 (_live_detection) 字段
-
-| 字段 | 说明 |
-|------|------|
-| face_jpeg / face_bbox | 人脸裁剪图 + 位置 |
-| name / person_id / similarity | 识别身份 + 相似度 |
-| pose_kp_count / pose_desc | 关键点数 + 姿态描述 |
-| direction / zone / track_id | 进出方向 + 区域 + 轨迹ID |
-
-### FaceRecognizer 关键参数
-
-| 参数 | 值 | 说明 |
-|------|-----|------|
-| model | `buffalo_l` | SCRFD + ArcFace |
-| det_size | `320×320` | 检测输入尺寸 |
-| det_thresh | `0.3` | 检测置信度阈值 |
-| MATCH_THRESHOLD | `0.42` | 余弦相似度匹配阈值 |
-| gallery_ttl | `30s` | 人脸库刷新间隔 |
-| embedding | `512维 float32` | ArcFace 特征向量 |
-
-### DoorCapture 关键参数
-
-| 参数 | 值 | 说明 |
-|------|-----|------|
-| capture_interval | `5s` | 自动抓拍间隔 |
-| det_score 阈值 | `0.45` | 抓拍最低置信度 |
-| 去重阈值 | `0.55` | 余弦相似度去重 |
-| ISAPI page_size | `10` | 人员拉取分页大小 |
-| candidates 上限 | `100` | 候选人列表上限 |
-
----
-
-## 📡 API 端点
-
-### 门禁控制
-| 方法 | 路径 | 说明 |
-|------|------|------|
-| GET | `/api/door/status` | 门状态 + 7项评分 |
-| POST | `/api/door/open` | ISAPI 开门 |
-| POST | `/api/door/close` | ISAPI 关门 |
-| POST | `/api/door/toggle` | 切换门状态 |
-| GET | `/api/door/stats` | 统计 (今日/周/累计) |
-| GET | `/api/door/recent-opens` | 最近开门+截图 |
-| POST | `/api/door/detector/reset` | 重置视觉检测校准 |
-
-### 摄像头
-| 方法 | 路径 | 说明 |
-|------|------|------|
-| GET | `/api/camera/live` | 单帧 JPEG |
-| GET | `/api/camera/stream` | MJPEG 主流（主码流） |
-| GET | `/api/camera/debug/stream` | 四画面合一调试流（门线\|人脸\|人体\|骨骼） |
-| GET | `/api/camera/status` | RTSP 状态 |
-
-### 实时识别
-| 方法 | 路径 | 说明 |
-|------|------|------|
-| GET | `/api/detection/live` | 实时识别数据（人脸+姓名+姿态+进出推测+门状态） |
-| GET | `/api/detection/face.jpg` | 最新检测到的人脸裁剪图 |
-
-### 人员追踪 (视觉)
-| 方法 | 路径 | 说明 |
-|------|------|------|
-| GET | `/api/personnel/stats` | 今日进出统计（daily_personnel + 实时inside） |
-| GET | `/api/personnel/daily-stats` | **今日人员统计卡**（total_enter/total_exit/current_inside/peak_inside） |
-| GET | `/api/personnel/tracked` | 实时追踪列表 |
-| GET | `/api/personnel/events` | 跨越事件 |
-| GET | `/api/personnel/inside` | 当前在内人员 |
-| GET | `/api/personnel/records` | 进出记录 |
-
-### 人脸管理
-| 方法 | 路径 | 说明 |
-|------|------|------|
-| GET | `/api/faces` | 人员列表 (含人脸/特征状态) |
-| POST | `/api/faces/register` | 上传照片注册人脸 |
-| POST | `/api/faces/capture/<id>` | 从摄像头捕获注册 |
-| DELETE | `/api/faces/<id>` | 删除人脸特征 |
-| GET | `/api/faces/photo/<id>` | 获取人脸照片 |
-| POST | `/api/faces/re-extract` | 为有照片无特征的人员补提人脸特征 |
-
-### 门禁取流 (DS-K1T341M)
-| 方法 | 路径 | 说明 |
-|------|------|------|
-| GET | `/api/door-capture/stream` | 门禁设备 MJPEG 流 |
-| GET | `/api/door-capture/status` | 连接状态 |
-| GET | `/api/door-capture/candidates` | 抓拍候选人 |
-| POST | `/api/door-capture/enroll` | 注册候选人 |
-| DELETE | `/api/door-capture/candidates/<id>` | 删除候选人 |
-| POST | `/api/door-capture/pull-persons` | ISAPI 拉取设备人员 |
-| POST | `/api/door-capture/sync-to-facedb` | 同步到人脸库 |
-
-### 人员管理 (CRUD)
-| 方法 | 路径 | 说明 |
-|------|------|------|
-| GET | `/api/personnel/known` | 已知人员列表 |
-| POST | `/api/personnel/known` | 添加人员 |
-| PUT | `/api/personnel/known/<id>` | 更新姓名 |
-| DELETE | `/api/personnel/known/<id>` | 删除人员 |
-
-### 其他
-| 方法 | 路径 | 说明 |
-|------|------|------|
-| GET | `/api/health` | 健康检查 |
-| GET | `/api/logs` | 操作日志 |
-| GET | `/api/door/snapshot/<id>` | 开门截图 |
-
-### WebSocket 事件
-| 事件 | 方向 | 说明 |
-|------|------|------|
-| `door_state_changed` | 推送 | 门状态变化 |
-| `door_stats_changed` | 推送 | 开门统计变化 |
-| `person_events` | 推送 | 跨越事件（含人脸/姓名/方向） |
-| `personnel_update` | 推送 | 在内人数变化 → 前端统计卡即时刷新 |
-
----
-
-## 🗄️ 数据库
-
-### door_events.db
-
-| 表 | 字段 | 说明 |
-|----|------|------|
-| `door_events` | id, event_type, timestamp, confidence, snapshot_path | 开关门事件 + 截图 |
-| `door_daily_stats` | date(PK), open_count, close_count | 每日统计 |
-
-### personnel.db
-
-| 表 | 字段 | 说明 |
-|----|------|------|
-| `known_persons` | id, name, department, phone, **face_embedding**(BLOB 512×f32), face_photo_path, is_active | 已知人员 + 人脸特征 |
-| `access_records` | id, person_id(FK), person_name, direction, confidence, face_photo_path, is_stranger | 进出记录（跨越事件写入） |
-| `stranger_records` | id, face_embedding, face_photo_path, first_seen, last_seen, seen_count | 陌生人记录 |
-| `daily_personnel` | date(UNIQUE), total_enter, total_exit, peak_inside, current_inside | 每日人员统计（跨越时 upsert） |
-
----
-
-## 🖥️ 前端页面
-
-### 第一页：监控面板 (`/`)
-- **左**：MJPEG 实时流（主码流，HUD 叠加 ×4.0）/ 快照切换 / **DEBUG 四画面**（门线|人脸|人体|骨骼可点击放大单面板）
-- **右上**：门禁状态卡 + **开门按钮内嵌**（门扇动画/文字/最近操作/开门按钮构成一个完整卡片）
-- **门状态同步**：每秒轮询 GlassDoorDetector 视觉检测 → 门状态卡实时同步
-- **实时识别卡**：人脸照片 + 姓名（已注册绿/陌生橙）+ 相似度 + 姿态 + 进出推测 + 紧凑评分条（2秒轮询，无人脸时保留上一个识别到的人）
-- **今日人员统计卡**：累计进入/离开/当前在内/峰值（3s 轮询 `/api/personnel/daily-stats` + `personnel_update` WebSocket 即时刷新）
-- **右下**：开门统计折线图 + 最近开门记录 + 截图弹窗
-
-### 第二页：门禁取流 (`/door-stream`)
-- **左**：DS-K1T341M 实时 MJPEG 流（1280×720）+ 自动抓拍状态
-- **右上**：设备人员拉取（ISAPI）+ **同步到人脸库**按钮
-- **右下**：抓拍候选人 **4×4 网格**（一屏16人，固定4列，照片+时间+分数）→ 注册/删除
-- **注册弹窗**：姓名栏**下拉选择未注册人脸的人员**（自动带出部门），也可手动输入
-
-### 第三页：人脸管理 (`/faces`)
-- 人员卡片网格：照片 + 姓名 + 部门 + 注册状态徽章
-- 操作：上传 / 摄像头捕获 / 删除人脸 / 删除人员
-- **补提特征**按钮（为有照片无特征者重新提取）
-- 状态徽章：**已注册**（有特征）/ **待特征**（有照片无特征）/ **无人脸**
-
----
-
-## 📊 前端主要状态变量 (door-control.component.ts)
-
-| 变量 | 类型 | 来源 | 刷新频率 | 用途 |
-|------|------|------|---------|------|
-| `visualDetected` | `boolean` | GlassDoorDetector → `/api/door/status` | **1s** | 门状态卡动画+文字 |
-| `visualConfidence` | `number` | GlassDoorDetector | 1s | 置信度评分条 |
-| `scores[7]` | `dict` | 7项子评分 (seam/motion/diff等) | 1s | 紧凑评分横条 |
-| `liveDetection` | `LiveDetection` | 实时识别 `/api/detection/live` | **2s** | 识别卡：人脸+姓名+姿态+进出 |
-| `liveFaceUrl` | `string` | `/api/detection/face.jpg?t=` | 识别到新人时 | 人脸照片（不变不刷新） |
-| `dailyPeopleStats` | `DailyPeopleStats` | `/api/personnel/daily-stats` | **3s + WS** | 今日人员统计卡 |
-| `showDebug` | `boolean` | 用户点击 DEBUG 按钮 | 手动 | 是否显示调试画面 |
-| `debugView` | `string` | 用户点击象限或返回按钮 | 手动 | combined/door/face/body/pose |
-| `doorStatus` | `DoorStatus` | ISAPI + WebSocket | WS推送 | 门设备信息+最近操作 |
-| `doorStats / todayOpens` | `obj / number` | `/api/door/stats` + WebSocket | WS推送 | 开门统计图表 |
-| `streamMode` | `string` | 用户切换 | 手动 | mjpeg/snapshot |
-| `loading` | `boolean` | 开门请求中 | — | 按钮禁用态 |
-
-> 关键：`visualDetected` 每秒更新一次（`pollScores()` 挂 1s 定时器），确保门状态卡与 GlassDoorDetector 实时同步。`dailyPeopleStats` 除 3s 轮询外还监听 `personnel_update` WebSocket 实现跨越即时刷新。
-
----
-
-## 🔧 主函数一览
-
-### app.py — 后端入口
-
-| 函数 | 职责 |
-|------|------|
-| `rtsp_capture_loop()` | 后台线程：RTSP 主码流解码 → 门检测 → 追踪+跨越 → 实时识别 → 编码 → 调试帧（主循环） |
-| `overlay_hud(frame)` | 主画面 HUD 叠加（时间戳/门状态/统计/×4.0 文字/右对齐防溢出） |
-| `hik_door_control(cmd)` | ISAPI PUT 远程开门/关门（DS-K1T341M） |
-| `start_rtsp_capture()` / `start_mqtt()` | 启动后台线程 |
-| `daily_people_stats()` | 今日人员统计 API（daily_personnel 表读取） |
-| `door_capture_stream()` 等 46 个 | Flask REST API + WebSocket |
-
-### person_tracker.py — 人体追踪 + 跨越状态机 + 骨骼 + 实时识别
-
-| 方法 | 职责 |
-|------|------|
-| `process_frame(frame, original)` | YOLO 检测 → 质心追踪 → 跨越判定 → 人脸识别（主入口） |
-| `_point_zone(cx, cy, w, h)` | 区域判定：outside/inside/middle/**off**（x<0.52w 线外） |
-| `_check_crossings(h, w, original)` | **稳定侧状态机**：side 翻转 + 2帧确认 + 1s冷却 → 跨越事件 |
-| `_create_event(tid, track, direction, frame)` | 跨越事件：人脸识别 → access_records + daily_personnel 写库 |
-| `_update_tracks(detections)` | 质心最近邻匹配（dist<150px），初始化 track 状态机字段 |
-| `_cleanup_tracks()` | 清理超时轨迹（timeout=2s） |
-| `run_live_detection(frame)` | 实时人脸+姿态+进出推测，存储到 `_live_detection` |
-| `generate_combined_debug_frame(frame, door_detector)` | 四画面合成（门 ROI 画在门面板内） |
-| `generate_debug_panel(frame, panel, door_detector)` | 单面板生成（door/face/body/pose） |
-| `generate_pose_debug_frame(frame)` | 骨骼面板 + 门线内外计数 + 最近3条跨越事件 |
-| `overlay_bodies(frame)` | 主帧人体框+彩色渐隐轨迹+方向箭头 |
-| `get_live_detection()` | 返回实时识别数据（含 `face_live`/`face_last_seen`） |
-| `get_tracked_persons()` / `get_recent_events()` | 追踪列表 / 跨越事件 API 数据源 |
-| `_pick_device()` | GPU(cuda)→CPU 自动回退 |
-
-### face_recognizer.py — 人脸识别
-
-| 方法 | 职责 |
-|------|------|
-| `detect_and_embed(frame)` | SCRFD 检测 + ArcFace 512 维特征提取 |
-| `match(embedding)` | 余弦相似度匹配（阈值 0.42，库 30s 刷新） |
-| `recognize(frame)` | detect→embed→match 完整流程 |
-| `register_face(person_id, frame)` | 检测人脸→存特征→存照片 |
-| `_pick_providers()` | CUDAExecutionProvider→CPU 自动回退 |
-
-### person_db.py — 人员数据库
-
-| 函数 | 职责 |
-|------|------|
-| `insert_access_record(...)` | 跨越事件写入（enter/exit + 人脸 + 置信度） |
-| `upsert_daily_personnel()` / `upsert_daily_personnel_exit()` | 每日人员统计累加（enter/exit 分别调用） |
-| `get_daily_stats_for_frontend()` | 今日统计卡数据（total_enter/total_exit/current_inside/peak_inside） |
-| `get_currently_inside()` / `get_inside_count()` | 当前在内人员（最新记录为 enter 且无后续 exit） |
-
-### door_capture.py — 门禁取流
-
-| 方法 | 职责 |
-|------|------|
-| `_capture_loop()` | DS-K1T341M RTSP 取流，每 5s 自动人脸抓拍 |
-| `pull_device_persons()` | ISAPI 人员拉取（分页 10 条/页） |
-
-### door_detector.py — 门视觉检测
-
-| 方法 | 职责 |
-|------|------|
-| `detect(frame)` | 3 旋转 ROI → 7 项评分 → 白天/夜晚双公式 → 门开/关判定 |
-| `draw_rois(frame)` | 绘制门缝(center_gap)和门扇(left/right_door) ROI 框 |
-
----
-
-## 📊 数据流
-
-```
-                          ┌─────────────────────────────────────────┐
-                          │           DS-K1T341M 门禁设备            │
-                          │  192.168.1.110                          │
-                          │  ┌─────────┐  ┌──────────────────────┐ │
-                          │  │ RTSP摄像头│  │ ISAPI 人员库 (32人)  │ │
-                          │  │ 1280×720 │  │ UserInfo/Search      │ │
-                          │  └────┬─────┘  └──────────┬───────────┘ │
-                          └───────┼───────────────────┼─────────────┘
-                                  │                   │
-                    ┌─────────────▼──────┐  ┌────────▼────────────┐
-                    │ DoorCapture 取流    │  │ pull_device_persons │
-                    │ 每5s自动抓拍人脸    │  │ 拉取姓名+工号       │
-                    │ det_score≥0.45     │  │ 分页10条/页         │
-                    │ 去重sim>0.55       │  └────────┬────────────┘
-                    └────────┬───────────┘           │
-                             │                       │ sync-to-facedb
-                    ┌────────▼───────────┐  ┌────────▼────────────┐
-                    │ 候选人列表          │  │ known_persons 表    │
-                    │ data/captures/     │  │ (姓名+工号入库)     │
-                    │ 用户确认→注册       │  └────────┬────────────┘
-                    └────────┬───────────┘           │
-                             │ enroll                │ 上传照片
-                    ┌────────▼───────────────────────▼────────────┐
-                    │           FaceRecognizer                     │
-                    │  InsightFace buffalo_l (GPU CUDA)            │
-                    │  SCRFD检测 → ArcFace特征(512维) → 余弦匹配   │
-                    │  threshold=0.42, 库30s刷新                   │
-                    └────────┬────────────────────────────────────┘
-                             │
-              ┌──────────────▼──────────────────┐
-              │     PersonTracker (YOLOv8n)      │
-              │  人体检测 → 质心追踪             │
-              │  稳定侧状态机: side翻转+2帧确认   │
-              │  +1s冷却 → 跨越事件              │
-              │  跨越时: 人体框上部35% → 人脸识别 │
-              │  → access_records + daily_personnel│
-              │  → WS推送 personnel_update        │
-              └──────────────┬──────────────────┘
-                             │
-              ┌──────────────▼──────────────────┐
-              │     GlassDoorDetector            │
-              │  3旋转ROI → 7项评分 → 门状态     │
-              │  开门事件 → door_events + 截图    │
-              └─────────────────────────────────┘
+door_detector   = GlassDoorDetector()
+person_tracker  = PersonTracker()
+face_recognizer = FaceRecognizer()
+reid_recognizer = ReIDRecognizer()
+person_tracker.face_recognizer = face_recognizer   # 注入
+person_tracker.reid_recognizer = reid_recognizer   # 注入
+door_capture    = DoorCapture(DOOR_DEVICE_CONFIG, face_recognizer)
+door_event_poller = DoorEventPoller(DOOR_DEVICE_CONFIG)
+correlator      = VerificationCorrelator(person_tracker,
+                    door_capture=door_capture, reid_recognizer=reid_recognizer)
 ```
 
 ---
 
-## ⚡ GPU / CPU 配置
+## 3. 后端关键变量
 
-**GPU**: NVIDIA GeForce RTX 4060 Ti 8GB (LXC 容器 202 直通)
+### 3.1 `app.py` 配置与全局状态
+
+| 变量 | 类型 | 说明 |
+|---|---|---|
+| `CAMERA_CONFIG` | dict | 摄像头 IP/账号/主/子码流 RTSP URL |
+| `DOOR_DEVICE_CONFIG` | dict | DS-K1T341M IP/账号/超时 |
+| `MQTT_CONFIG` | dict | Broker `test.mosquitto.org:1883`，5s 发布周期 |
+| `door_state` | dict | 门状态总线：`is_open`、`visual_detected`、`visual_confidence`、`scores{seam,motion,diff,variance,edge,panel,night}`；被注入 `person_tracker.door_state` |
+| `door_stats` | dict | 内存开关门统计（daily/hourly_today/today_total），DB 失败时回退用 |
+| `rtsp_frame` / `rtsp_debug_frame` | bytes | 最新主画面/Debug 画面 JPEG（`rtsp_frame_lock` 保护） |
+| `rtsp_connected` | bool | 摄像头 RTSP 连接状态 |
+| `debug_viewers` / `debug_mode` | int / str | Debug 流观看计数；模式 `combined/door/face/body/pose`，**viewers>0 才生成 Debug 帧** |
+| `person_events` | list | 最近跨越事件缓存，上限 50 条（`person_events_lock`） |
+| `access_log` | list | 操作日志，上限 50 条 |
+| `last_visual_state` | bool | 上一帧视觉门状态，`record_door_event()` 检测关→开跳变 |
+| `hik_device_connected` | bool | 门禁 ISAPI 连通状态 |
+
+### 3.2 `PersonTracker` 关键参数与轨迹字段
 
 | 参数 | 值 | 说明 |
-|------|-----|------|
-| 编码 | H.264 主码流 1440p | ISAPI 设 H.264 后需重启摄像头 |
-| YOLOv8n | **GPU (cuda:0)** | 全帧率检测（`detect_interval=1`），~278 MiB |
-| YOLO11n-pose | **GPU (cuda:0)** | 骨骼检测，与 YOLO 共享显存 |
-| InsightFace | **GPU (CUDAExecProvider)** | 人脸检测+识别，~550 MiB |
-| 跳帧 | 1/2 | 12.5fps 处理，解码每帧运行 |
-| JPEG quality | 70/65 | 主帧/调试帧（1440p q=85 时编码占 ~50% CPU） |
-| 门检测 | 每处理帧 | 12.5fps |
+|---|---:|---|
+| `door_line_ratio` | 0.234 | 门线中心高度（帧高比例） |
+| `door_line_angle` | 45° | 门线旋转角 |
+| `_line_start_x_ratio` | 0.52 | 门线起点（上端缩短 40%，绘制=判定区域） |
+| `cross_zone_margin` | 0.05 | middle 迟滞带半宽（帧高比例） |
+| `cross_confirm_frames` | 2 | 对侧连续确认帧数 |
+| `cross_cooldown` | 1.0s | 同轨迹事件冷却 |
+| `track_timeout` | 2.0s | 轨迹超时清理 |
+| `_max_dist` | 150px | 质心最近邻匹配最大距离 |
+| `detect_interval` | 1 | 全帧率检测 |
+| `face_sample_interval` | 5 帧 | 轨迹期人脸采样周期 |
+| `face_sample_max` | 5 | 单轨迹人脸投票候选数 |
+| `harvest_threshold` | 0.55 | 高分自举阈值（高于 match 0.42） |
+| `reid_id_threshold` | 0.65 | ReID 身份判定阈值（高于 reid match 0.55） |
+| `pose_sample_interval/max` | 10 帧 / 5 | Pose 签名采集周期与轨迹缓存数 |
+| `pose_id_threshold` | 0.90 | Pose 身份判定阈值（弱特征用高阈值） |
+| `fusion_w_enter` | face 0.28 / reid 0.14 / pose 0.03 | 入门融合权重 |
+| `fusion_w_exit` | face 0.12 / reid 0.25 / pose 0.08 | 出门融合权重（ReID/Pose 上调） |
 
-**实测稳态**: GPU ~1043 MiB (12%)，CPU 主线程 ~33%（核心处理）+ 解码线程低负载。
+每条 `tracks[tid]` 轨迹字段：`centroid`、`bbox`、`conf`、`last_seen/first_seen`、`path`(deque 60 点)、`color`、`zone`(outside/inside/middle)、`side`(稳定侧，不含 middle)、`pending_side`、`pending_count`、`last_event_ts`、`direction`(enter/exit)、`name`、`person_id`、`reid_samples`(≤80)、`face_samples`(≤5，投票候选)、`pose_samples`(≤5，骨骼签名)、`identity_source`、`identity_score`、`fusion`。
 
-> ⚠️ 部署必须用 `start.sh` 启动（设 `LD_LIBRARY_PATH` 指向 cu12 库），直接 `python app.py` 会导致 InsightFace 静默回退 CPU。
+> 跨越判定 = 稳定侧翻转 + 连续 2 帧确认 + 1s 冷却；middle 带只更新显示、不改稳定侧。
+
+### 3.3 `PersonTracker._live_detection`（前端识别卡数据源）
+
+`face_jpeg`、`face_bbox`、`name`、`person_id`、`similarity`、`det_score`、`face_last_seen`、`face_live`、`pose_kp_count`、`pose_desc`、`direction`、`zone`、`track_id`、`timestamp`。
+
+### 3.4 识别器与关联器阈值
+
+| 模块 | 变量 | 值 |
+|---|---|---|
+| `FaceRecognizer` | `MATCH_THRESHOLD` | 0.42（余弦相似度） |
+| | det_size / det_thresh | 320×320 / 0.3 |
+| | `_gallery_ttl` | 30s（图库缓存） |
+| `ReIDRecognizer` | `MATCH_THRESHOLD` | 0.55 |
+| | 输入尺寸 | 256×128 |
+| `DoorCapture` | `_capture_interval` | 5s 自动抓拍 |
+| | 抓拍 det 阈值 / 去重阈值 / 反哺阈值 | 0.45 / 0.55 / 0.55 |
+| `DoorEventPoller` | 轮询周期 | 2s（`major=5, minor=75/38`，仅记录+即时采样） |
+| `person_db.store_sample_dedup` | `SAMPLE_DEDUP_SIM` | 0.65（样本去重） |
+| | 自动来源配额 | face ≤10 / reid ≤20 每人 |
+| 融合分数 | 权重 | `door×0.55 + face×0.30 + reid×0.15`（绑定停用后 door 恒为 0） |
 
 ---
 
-## 🌋 遇到的坑（Pitfalls）
+## 4. 前端关键变量
 
-| 问题 | 现象 | 根因 | 解决 |
-|------|------|------|------|
-| **跨越事件被 middle 带吞掉** | zone 计数变化但无跨越事件（v4.4 修复） | 旧逻辑要求 outside→inside 一帧直接跳变，人经过 middle 迟滞带时 `prev_zone` 被覆盖，到对侧后不匹配任何条件 | 重写为稳定侧状态机：side 只记 outside/inside，middle/off 不覆盖，翻转+2帧确认+1s冷却 |
-| **远端跑旧代码** | 前端统计卡不更新，debug 内存计数正常 | 本地改动未提交未部署，远端没有 `/api/personnel/daily-stats` 接口 | sync_ct202.py 同步 + 重启；部署后验证接口存在 |
-| **CUDA 版本错配** | InsightFace 静默回退 CPU，GPU 利用率 0% | torch=cu13 (`.so.13`)，onnxruntime-gpu 需要 cu12 (`.so.12`)，加载失败无声降级 | 装 `nvidia-*-cu12` 并存（不同 soname），`start.sh` 设 `LD_LIBRARY_PATH` |
-| **ISAPI 响应截断** | 拉取设备人员返回 0 人 | DS-K1T341M 的 `maxResults=50` 时 JSON 被截断 | 改为 `maxResults=10` 分页 |
-| **门 ROI 错位** | 门扇/门缝框出现在右上画面 | `draw_rois` 画在合图全尺寸坐标上，落到右上格 | 移到门面板单帧内绘制 |
-| **InsightFace 模型下载超时** | 280MB 模型 GitHub 30KB/s | GFW 限速 | ghfast.top 镜像 + Python zipfile 解压（容器无 unzip） |
-| **门状态卡滞后 30s** | 卡片与视觉检测不同步 | `pollScores()` 定义了但从未挂定时器 | 加 `setInterval(pollScores, 1000)` |
-| **pip 缓存占满磁盘** | 磁盘 94%，无法安装新包 | 7.1G 缓存未清理 | `rm -rf /root/.cache/pip` |
-| **onnxruntime 无 print 缓冲** | 模型加载成功但不显示日志 | Python print 写文件缓冲 | 改用 `nvidia-smi` 查 GPU 显存确认加载 |
-| **HEVC→H.264 节省 66% CPU** | H.264 1440p 全帧率 CPU 99.9%→HEVC 软解比 H.264 贵 2-4× | 摄像头主码流默认 HEVC，ISAPI 改 H.264 后需 **重启摄像头** 才生效（`PUT /ISAPI/System/reboot`） |
-| **JPEG 编码吃满 CPU** | 1440p q=85 时编码占 ~50% CPU | q=70 肉眼几乎无差，CPU 降 60 个百分点 |
+### 4.1 `DoorControlComponent`（监控面板）
+
+| 变量 | 类型 | 说明 |
+|---|---|---|
+| `doorStatus` | `DoorStatus` | 门状态（含 scores 七项评分） |
+| `visualDetected` / `visualConfidence` | bool / number | 视觉门状态与置信度 |
+| `scores` / `scoreKeys` / `scoreLabels` | object | 七项评分及中文标签（黑线/门扇/运动/差异/方差/边缘/夜间） |
+| `streamMode` | `'mjpeg'\|'snapshot'` | 主画面模式；snapshot 模式 200ms 轮询 |
+| `showDebug` / `debugView` | bool / string | Debug 开关；`combined/door/face/body/pose` |
+| `liveDetection` | `LiveDetection` | 实时识别卡（name/person_id/similarity/pose/direction/zone） |
+| `liveFaceUrl` / `lastFaceSeen` | string | 人脸裁剪图 URL；`face_last_seen` 变化才刷新图 |
+| `recentRecognitions` | array | 最近 3 条识别记录（含 fusion 分数） |
+| `dailyPeopleStats` | `DailyPeopleStats` | `{total_enter, total_exit, current_inside, peak_inside}` |
+| `doorStats` / `todayOpens` / `totalOpens` | - | 开关门统计 + 周折线图（Chart.js） |
+| `recentOpens` / `selectedSnapshot` | - | 最近开门记录与截图弹窗 |
+
+轮询节奏：门状态 1s、实时识别 2s、识别记录 2.5s、人员统计 3s、摄像头状态 30s；Socket.IO 监听 `door_state_changed` / `door_stats_changed` / `personnel_update`。
+
+### 4.2 `DoorStreamComponent`（门禁取流页）
+
+`streamUrl`、`candidates`（抓拍候选人）、`devicePersons`（设备拉取人员，`employee_no`）、`enrollTarget/enrollName/enrollDept/enrollNameSelect`（注册弹窗）、`unregisteredPersons`。
+
+### 4.3 `FaceManagementComponent`（人脸管理页）
+
+人员列表 `FacePerson{id, name, department, phone, has_face, has_embedding, ...}`；操作均按 `p.id`（即 person_id）：注册 `registerFace(p.id, file)`、摄像头捕获 `captureFace(p.id)`、删除特征 `deleteFace(p.id)`、删人 `deletePerson(p.id)`。
+
+### 4.4 Service 层
+
+| Service | 关键方法 |
+|---|---|
+| `DoorService` | `getDoorStatus/openDoor/closeDoor/getDoorStats/getLiveDetection/getDailyPeopleStats/connectSocket`；Socket 连接 `io('')` 同源 |
+| `DoorStreamService` | `getCandidates/enroll(candidateId,name,dept)/pullPersons/syncToFacedb(persons)` |
+| `FaceService` | `getPersons/addPerson/registerFace/captureFace/deleteFace/reExtract` |
 
 ---
 
-## 🚀 部署
+## 5. person_id 处理流程（核心）
 
-### 本地开发
+**`person_id` = `known_persons.id`（SQLite AUTOINCREMENT 主键）**，是全系统唯一的人员身份标识。陌生人事件 `person_id = NULL`。
 
-```bash
+### 5.1 person_id 的产生（三个入口）
+
+```text
+① 人脸管理页手工添加
+   FaceService.addPerson() → POST /api/personnel/known
+   → person_db.add_known_person() → 返回新 person_id
+
+② 门禁抓拍候选人注册
+   DoorCapture 自动抓拍 → candidates[]
+   → POST /api/door-capture/enroll
+   → enroll_candidate() → add_known_person() + update_face_embedding()
+
+③ 设备人员同步
+   POST /api/door-capture/pull-persons  (ISAPI UserInfo/Search 分页)
+   → POST /api/door-capture/sync-to-facedb（按姓名去重）
+   → add_known_person(name, department=employee_no)
+   ⚠ 设备工号 employee_no 存在 known_persons.department 字段！
+```
+
+### 5.2 person_id 的识别绑定
+
+**跨越事件：轨迹级多帧人脸投票（v4.5 起，替代单帧赌博）**
+
+```text
+轨迹存活期间：每 5 个处理帧对人体框上部 35% 跑一次 detect_and_embed
+→ track["face_samples"] 缓存 det_score 最高的 5 个 embedding
+
+_check_crossings() 稳定侧翻转确认 → _create_event()
+   ├─ 候选 = 轨迹缓存样本 + 跨越瞬间补采 1 次
+   ├─ 逐个 match()（图库 = known_persons.face_embedding ∪ face_samples('face')）
+   ├─ best-of-N 投票：票数优先，平票比最高相似度
+   │    ├─ 有票 → person_id = 胜者; is_stranger=0; identity_source="face"
+   │    └─ 无票 ↓
+   ├─ ReID 身份投票（v4.6 兜底，出门背对/低头场景）
+   │    轨迹 reid_samples 逐个 match()，sim ≥ 0.65 计票，同规则决胜
+   │    ├─ 有票 → person_id = 胜者; identity_source="reid"
+   │    └─ 无票 ↓
+   ├─ Pose 骨骼签名投票（v4.7 第三级弱身份票）
+   │    轨迹 pose_samples（体型比例 5 维签名）逐个 match，sim ≥ 0.90 计票
+   │    ├─ 有票 → person_id = 胜者; identity_source="pose"
+   │    └─ 无票 → person_id=None; is_stranger=1（"人员#tid"）
+   ├─ person_db.insert_access_record(person_id, ...) → 实时事件
+   └─ 高分自举（见 5.4）
+```
+
+**Pose 骨骼签名（v4.7）**：从 COCO 17 关键点提取 5 维尺度不变体型比例（肩宽/躯干、胯宽/躯干、腿长/躯干、臂长/躯干、全身跨度/躯干），L2 归一化后余弦匹配，图库存 `face_samples(sample_type='pose')`。弱特征，只做第三级身份票和低权重融合分量；Pose 确认的事件不反哺图库。
+
+**方向相关融合权重（v4.6/v4.7）**：出门时人脸不可见概率高，ReID/Pose 权重上调——
+`enter: door×0.55 + face×0.28 + reid×0.14 + pose×0.03`；`exit: door×0.55 + face×0.12 + reid×0.25 + pose×0.08`。
+实测同一人当日 ReID 得分 0.87-0.89（高于人脸 0.58-0.77），因为 ReID 样本来自当天同衣着。
+
+**门禁验证事件：仅记录 + 即时正脸采样（v4.5 起降级）**
+
+原"20 秒窗口验证↔跨越关联绑定"已取消（身份确认延迟约 25s，实时性差）。
+`DoorEventPoller` 每 2s 轮询 AcsEvent（major=5, minor=75卡/38脸），验证事件只做：
+
+```text
+correlator.on_verification(v)
+   ├─ insert_door_verification() → status='recorded'（考勤日志用途）
+   └─ _harvest_doorcam_face() 异步线程：2s 内 5 次门禁机正脸采样取最优
+        → store_sample_dedup(source='door_verify') → 图库即时失效刷新
+```
+
+### 5.3 person_id 的消费（查询与展示）
+
+| 消费点 | 说明 |
+|---|---|
+| `FaceRecognizer._refresh_gallery()` | 图库条目携带 person_id，`match()` 返回 `(person_id, name, sim)`；`invalidate_gallery()` 使样本即时生效 |
+| `ReIDRecognizer` | 图库来自 `face_samples('reid')`，每次 match 实时读库（无 TTL） |
+| `_live_detection.person_id` | → `/api/detection/live` → 前端识别卡 |
+| `get_currently_inside()` | SQL 按 `COALESCE(person_id, person_name||'_stranger')` 分组判在内 |
+| `get_person_today_stats(person_id)` | → `/api/personnel/person/<id>/stats` |
+| `door_verifications` | 验证考勤记录（status 恒为 `recorded`） |
+| 前端 | `LiveDetection.person_id`、`FacePerson.id`、识别记录的 `person_id` |
+
+### 5.4 样本自举闭环（v4.5 实时版）
+
+三路自动来源，全部由**高分人脸匹配提供身份标签**，不依赖门禁验证窗口：
+
+```text
+① auto_cross  跨越事件身份确认（人脸 sim≥0.55 或 ReID sim≥0.65）
+   → 人脸（仅人脸确认时）+ 轨迹 ReID（≤5条）+ Pose 签名（≤3条）立即入库
+
+② door_cam    DoorCapture 每 5s 抓拍，人脸 match ≥ 0.55
+   → 门禁机正脸入库；同框按人脸框外扩估算人体区域
+   → ReID 样本入库（裁剪高<160px 或宽<80px 时放弃）
+
+③ door_verify 验证事件到达即触发门禁机 2s 正脸采样（质量最高）
+
+统一入口 person_db.store_sample_dedup()：
+  去重阈值 0.65（与主特征及已有样本比对）
+  自动来源配额：face ≤10 条/人，reid/pose ≤20 条/人（按 det_score 淘汰）
+  防污染护栏：ReID 样本若 match 到他人则丢弃；Pose 确认的事件不反哺
+→ face 样本入库后 invalidate_gallery()，下次 match 立即生效
+```
+
+**双阈值设计**：0.42 用于显示身份（match），0.55 才允许写入图库（harvest），防止误识别样本滚雪球污染图库。
+
+### 5.5 person_id 全流程图
+
+```text
+员工首次录入(①②③) ──→ known_persons.id = person_id
+                              │
+        ┌─────────────────────┼──────────────────────┐
+        ▼                     ▼                      ▼
+  face_embedding         department=工号         face_samples
+        │                     │                (auto_cross/door_cam/door_verify)
+        │                     │                      │
+   跨越多帧投票          门禁验证按工号查人      匹配图库(入库即刷新)
+        │                     │                      │
+        └──────→ access_records.person_id ←──────────┘
+                              │
+                    前端统计/在内人数/识别卡（实时，无25s延迟）
+```
+
+---
+
+## 6. 数据库结构
+
+### 6.1 `door_events.db`
+
+| 表 | 说明 |
+|---|---|
+| `door_events` | 视觉开关门事件（event_type/timestamp/confidence/snapshot_path） |
+| `door_daily_stats` | 每日开关门统计 |
+
+### 6.2 `personnel.db`
+
+| 表 | 关键字段 | 说明 |
+|---|---|---|
+| `known_persons` | `id`(=person_id)、`name`、`department`(存设备工号)、`face_embedding`、`face_photo_path` | 已知人员 |
+| `access_records` | `person_id`(可空)、`direction`、`is_stranger`、`confidence` | 跨越进出记录 |
+| `face_samples` | `person_id`、`embedding`、`sample_type`(face/reid)、`source`、`det_score` | 多样本图库 |
+| `door_verifications` | `employee_no`、`person_id`、`cross_record_id`、`status` | 验证↔跨越绑定结果 |
+| `stranger_records` | - | 陌生人历史（当前未启用写入） |
+| `daily_personnel` | `date`、`total_enter/exit`、`peak_inside`、`current_inside` | 每日人员统计 |
+
+**在内判定**：该 person_id 最新一条记录为 `enter` 且之后无 `exit`。
+
+---
+
+## 7. 主要 REST API
+
+| 分类 | 方法+路径 | 说明 |
+|---|---|---|
+| 门控 | GET `/api/door/status`、POST `/api/door/open|close|toggle` | ISAPI 控制 |
+| 统计 | GET `/api/door/stats`、`/api/door/recent-opens`、`/api/door/snapshot/<id>` | 开门统计与截图 |
+| 视频 | GET `/api/camera/live|stream|status`、`/api/camera/debug/stream|panel/<name>` | MJPEG 主/Debug 流 |
+| 识别 | GET `/api/detection/live`、`/api/detection/face.jpg`、`/api/recognition/recent|photo` | 实时识别与记录 |
+| 人员 | GET/POST `/api/personnel/known`、PUT/DELETE `/api/personnel/known/<person_id>` | 人员 CRUD |
+| 人员 | GET `/api/personnel/inside|records|stats|daily-stats|tracked|events`、`/api/personnel/person/<person_id>/stats` | 进出与统计 |
+| 人脸 | GET `/api/faces`、POST `/api/faces/register|capture/<person_id>|re-extract`、DELETE `/api/faces/<person_id>`、GET `/api/faces/photo/<person_id>` | 人脸管理 |
+| 门禁 | GET `/api/door-capture/stream|status|candidates`、POST `/api/door-capture/enroll|pull-persons|sync-to-facedb`、GET `/api/door/verifications`、`/api/door/face-samples/<person_id>` | 取流/注册/绑定调试 |
+| 日志 | GET `/api/logs`、`/api/logs/backend` | 日志 |
+
+**Socket.IO**：服务端推送 `door_state_changed` / `door_stats_changed` / `person_events` / `personnel_update`；客户端请求 `request_door_open`。
+
+---
+
+## 8. 开发、构建与部署
+
+```powershell
 # 后端
-cd backend
-python -m venv .venv
-.venv/Scripts/pip install -r requirements.txt
-python app.py                    # :10110
+cd C:\crestron\coding\hik_control\backend
+pip install -r requirements.txt
+python app.py                       # http://localhost:10110
 
-# 前端
-cd frontend
-npm install
-npx ng serve                     # :4200 (代理到 :5000)
+# 前端（改完必须重新构建，Flask 托管 dist/browser）
+cd C:\crestron\coding\hik_control\frontend
+npx ng build
+
+# 部署 LXC 202
+cd C:\crestron\coding\hik_control
+python deploy/sync_ct202.py         # 同步+重启+健康检查
+python deploy/check_dep.py          # 远程状态检查
 ```
 
-### LXC 容器 202 部署
+### 运行注意事项
 
-```bash
-# 前端改动后先构建
-cd frontend && npx ng build && cd ..
-
-# 一键部署（从 Windows）
-python deploy/deploy_ct202.py
-
-# 快速同步更新（后端py + 前端dist + 重启 + 健康检查）
-python deploy/sync_ct202.py
-
-# 重启服务
-python deploy/restart_ct202.py
-
-# 远程状态检查（health/CPU/GPU/人员统计/追踪/跨越）
-python deploy/check_dep.py
-```
-
-**远程**: PVE 192.168.1.3 → LXC 202 → 192.168.0.77
-**路径**: `/opt/hik_control/`
-**启动**: `bash /opt/hik_control/start.sh`（设 LD_LIBRARY_PATH，GPU 模式）
-**端口**: 10110
-
-> ⚠️ 前端源码改动后必须先 `npx ng build` 再 sync，否则上传的是旧 dist。
-
-### InsightFace 模型安装
-
-```bash
-# 容器内下载（使用 ghfast.top 镜像加速）
-mkdir -p /root/.insightface/models
-curl -L -o /tmp/buffalo_l.zip \
-  'https://ghfast.top/https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip'
-python3 -c "import zipfile; zipfile.ZipFile('/tmp/buffalo_l.zip').extractall('/root/.insightface/models/buffalo_l')"
-rm /tmp/buffalo_l.zip
-```
-
-模型文件 (~340MB):
-- `det_10g.onnx` (17MB) — SCRFD 人脸检测
-- `w600k_r50.onnx` (174MB) — ArcFace 人脸识别
-- `genderage.onnx` (1.3MB)
-- `2d106det.onnx` (5MB)
-- `1k3d68.onnx` (144MB)
-
-### YOLO 模型
-
-首次运行自动下载，GFW 环境可能较慢，可手动下载放到 `backend/` 目录：
-- `yolov8n.pt` (6.2MB) — 人体检测（主循环，全帧率）
-- `yolo11n-pose.pt` (~6MB) — 人体骨骼姿态（Debug 四画面 + 实时识别卡）
-
----
-
-## 🔧 使用说明
-
-### 人脸库建设流程
-
-```
-方式一：设备同步 + 抓拍注册（推荐）
-  1. 门禁取流页 → [拉取人员] → 显示设备32人
-  2. [→ 同步到人脸库] → 姓名+工号批量入库
-  3. 人站在门禁设备前 → 5s后自动抓拍 → 候选人出现（4×4网格）
-  4. 候选人 → [注册] → 下拉选择未注册人员姓名 → 人脸特征入库
-
-方式二：手动上传
-  1. 人脸管理页 → [添加人员] → 输入姓名
-  2. 人员卡片 → [📷 上传] → 选择人脸照片
-  3. 照片保存 → InsightFace提取特征 → 徽章变"已注册"
-
-方式三：摄像头捕获
-  1. 人脸管理页 → 人员卡片 → [🎯 捕获]
-  2. 从当前监控画面检测人脸 → 自动注册
-```
-
-### Debug 四画面（可点击放大）
-
-监控面板右下角 DEBUG 按钮开关。四画面 2×2，**每个象限可点击放大为全屏单面板**（`/api/camera/debug/panel/<name>`），左上角"← 返回四画面"还原。单面板模式下后端只生成对应的一路，不浪费 CPU。
-
-| 位置 | 内容 | 点击面板 |
-|------|------|---------|
-| 左上 | 门线区域着色 + ROI框(门缝/门扇) + 轨迹 + 参数面板 | door |
-| 右上 | InsightFace 人脸框 + 姓名标签 + 相似度 + 检测分 | face |
-| 左下 | 暗化画面 + YOLO框 + 彩色渐隐轨迹 + 质心光环 | body |
-| 右下 | YOLO11-pose 骨骼 + **门线内外计数** + **最近3条跨越事件** | pose |
-
-四画面文字 ×2.0（`DEBUG_FONT_SCALE`），主画面 HUD 文字 ×4.0（`HUD_FONT_SCALE`，右对齐防溢出）。
-
-关闭 DEBUG 时显示正常画面（人体框 + 彩色轨迹 + HUD×4.0）。
-
-### 门禁设备注意
-
-- DS-K1T341M **不支持** ISAPI 下载人脸图片（返回 notSupport）
-- 人员拉取使用 `maxResults=10` 分页（设备响应大小有限，maxResults=50 会截断）
-- 人脸图片通过门禁取流摄像头抓拍获取
-- 注册弹窗姓名栏可下拉选择"未注册人脸的人员"（来自设备同步），避免手动输错
+1. **GPU 启动**：远端必须用 `/opt/hik_control/start.sh`（设置 cu12 `LD_LIBRARY_PATH`），直接 `python app.py` 会让 InsightFace 静默回退 CPU。
+2. **前端先 build 再 sync**，否则远端仍是旧页面。
+3. **密码保护**：勿将真实设备密码提交 Git。
+4. **数据目录**：`backend/data/` 含数据库与人脸照片，删除前备份。
+5. **门线调参**：集中在 `PersonTracker.__init__()`，改后用 Debug `door` 面板验证绘制与判定区域一致。
+6. **端口**：以 `app.py` 的 10110 为准；`DEPLOY.md`/`DEPLOY_UBUNTU.md` 中的 5000 为历史版本。

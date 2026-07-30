@@ -166,12 +166,12 @@ face_recognizer = FaceRecognizer()
 reid_recognizer = ReIDRecognizer()
 person_tracker.face_recognizer = face_recognizer
 person_tracker.reid_recognizer = reid_recognizer
-door_capture = DoorCapture(DOOR_DEVICE_CONFIG, face_recognizer)
+door_capture = DoorCapture(DOOR_DEVICE_CONFIG, face_recognizer, reid_recognizer)
 
-# 门禁验证轮询 + 验证↔跨越关联绑定
+# 门禁验证轮询（降级：仅记录+即时正脸采样，不再做窗口跨越绑定）
 door_event_poller = DoorEventPoller(DOOR_DEVICE_CONFIG)
 correlator = VerificationCorrelator(
-    person_tracker, door_capture=door_capture, reid_recognizer=reid_recognizer)
+    door_capture=door_capture, face_recognizer=face_recognizer)
 
 person_events = []  # 最近的人员进出事件
 person_events_lock = threading.Lock()
@@ -321,9 +321,8 @@ def rtsp_capture_loop():
                 small_frame = cv2.resize(frame, (960, 540))
                 _, pevents = person_tracker.process_frame(small_frame, original_frame=frame)
                 try:
-                    reid_frame_samples = person_tracker.collect_reid_samples(small_frame)
-                    correlator.collect_reid_samples(reid_frame_samples)
-                    correlator.tick()
+                    # 逐帧填充轨迹 ReID 样本（供跨越高分自举使用）
+                    person_tracker.collect_reid_samples(small_frame)
                 except Exception as e:
                     print(f"[ReID] 逐帧采集异常: {e}")
                 if pevents:
@@ -332,11 +331,6 @@ def rtsp_capture_loop():
                         if len(person_events) > 50:
                             person_events = person_events[-50:]
                     socketio.emit("person_events", pevents)
-                    # 推送给验证↔跨越关联绑定器
-                    try:
-                        correlator.on_crossings(pevents)
-                    except Exception as e:
-                        print(f"[Correlator] 跨越推送异常: {e}")
                     try:
                         inside = person_db.get_currently_inside()
                         socketio.emit("personnel_update", {

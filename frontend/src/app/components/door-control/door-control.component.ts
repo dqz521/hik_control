@@ -217,6 +217,8 @@ export class DoorControlComponent implements OnInit, OnDestroy, AfterViewInit {
     switch (s) {
       case 'door': return '门禁';
       case 'face': return '人脸';
+      case 'reid': return 'ReID';
+      case 'pose': return '骨骼';
       case 'door+face+reid': return '门禁+人脸+ReID';
       default: return s || '待识别';
     }

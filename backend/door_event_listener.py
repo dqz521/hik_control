@@ -1,15 +1,16 @@
 # -*- coding: utf-8 -*-
 """
-DS-K1T341M 门禁验证事件轮询 + 验证↔跨越关联绑定
+DS-K1T341M 门禁验证事件轮询（降级版：仅记录 + 即时正脸采样）
 
 原方案用 ISAPI alertStream 长连接订阅事件，但 DS-K1T341M 有并发限制
 (deployExceedMax) 导致新订阅被拒绝。改用 AcsEvent 轮询：
-  每 2s 查询最近验证记录 → 解析 major=5/minor=75(验证通过) →
-  查工号对应姓名 → 推送给 Correlator 与跨越事件关联绑定
+  每 2s 查询最近验证记录 → 解析 major=5/minor=75(验证通过) → 查工号对应姓名
 
-两路样本来源：
-- door_verify: 验证瞬间从门禁机正面抓拍的正脸（质量最高，2s内采样取最优）
-- door_bind:   跨越事件中监控机拍到的人脸（姿态多样性）
+v4.5 起取消 20 秒窗口的验证↔跨越关联绑定（实时性差，身份确认延迟约 25s），
+验证事件只做两件事：
+  1. 记录到 door_verifications（status='recorded'，考勤日志用途）
+  2. 立即触发门禁机正脸采样（验证瞬间正脸质量最高，2s 内 5 次取最优）
+样本自举主链路已转移到 person_tracker（跨越高分自举）和 door_capture（正脸/ReID 反哺）。
 """
 import json
 import re
@@ -17,21 +18,7 @@ import threading
 import time
 from collections import deque
 
-import numpy as np
-import requests
-from requests.auth import HTTPDigestAuth
-
 import person_db
-
-# 关联窗口（秒）：验证事件前 5 秒 ~ 后 20 秒内的跨越
-WINDOW_BEFORE = 5.0
-WINDOW_AFTER = 20.0
-# 验证事件超过该时长未绑定则过期
-PENDING_TTL = WINDOW_AFTER + 5.0
-# face_samples 去重阈值
-SAMPLE_DEDUP_SIM = 0.65
-# 每人样本上限
-MAX_SAMPLES_PER_PERSON = 20
 
 
 def _strip_trailing_commas(text):
@@ -43,8 +30,6 @@ class DoorEventPoller:
 
     def __init__(self, device_config):
         self._cfg = device_config
-        self._auth = HTTPDigestAuth(
-            device_config["username"], device_config["password"])
         self._url = (f"http://{device_config['ip']}"
                      f"/ISAPI/AccessControl/AcsEvent?format=json")
         self._timeout = device_config.get("timeout", 8)
@@ -88,7 +73,7 @@ class DoorEventPoller:
 
         DS-K1T341M 的 Digest 认证与 requests.HTTPDigestAuth 不兼容，
         改用 curl 子进程调用（已验证可用）。maxResults=5 防 JSON 截断。
-        
+
         AcsEvent 按 serialNo 正序返回（最早的在前），需先查 totalMatches
         计算偏移跳到最新记录附近。
         """
@@ -198,230 +183,33 @@ class DoorEventPoller:
 
 
 class VerificationCorrelator:
-    """门禁验证事件 ↔ 视觉跨越事件关联绑定（自举式身份标注）"""
+    """降级版：门禁验证只作记录 + 即时正脸采样，不再做 20s 窗口跨越绑定
 
-    def __init__(self, person_tracker, door_capture=None, reid_recognizer=None, on_bind=None):
-        self._tracker = person_tracker
+    原绑定逻辑（窗口关联/身份回写/冲突判定）已删除：
+    - 实时性差：身份确认要等 20s 窗口结束，延迟约 25s
+    - 样本自举已由 person_tracker（跨越高分自举）+ door_capture（正脸/ReID 反哺）接管
+    保留此类仅为维持 DoorEventPoller 回调与 /api/door/verifications 调试接口。
+    """
+
+    def __init__(self, door_capture=None, face_recognizer=None):
         self._door_capture = door_capture
-        self._reid_recognizer = reid_recognizer
-        self._on_bind = on_bind
-        self._pending = deque(maxlen=50)
-        self._crossings = deque(maxlen=50)
-        self._bindings = deque(maxlen=100)
-        self._session_samples = {}  # verification db_id -> {track_id: [embedding, ...]}
+        self._face_rec = face_recognizer
+        self._records = deque(maxlen=50)
         self._lock = threading.Lock()
 
-    # ---- 事件入口 ----
     def on_verification(self, v):
+        """验证事件入口：记录 + 立即触发门禁机正脸采样"""
         with self._lock:
-            v["status"] = "pending"
-            v["_db_id"] = person_db.insert_door_verification(v)
-            self._pending.append(v)
-            self._resolve_locked()
+            vid = person_db.insert_door_verification(v)
+            person_db.set_door_verification_result(
+                vid, "recorded", detail="仅记录+即时采样（跨越绑定已停用）")
+            v["_db_id"] = vid
+            v["status"] = "recorded"
+            self._records.append(v)
         self._harvest_doorcam_face(v)
 
-    def tick(self):
-        """由视频主循环周期调用，推进25秒会话到期确认。"""
-        with self._lock:
-            self._resolve_locked()
-
-    def collect_reid_samples(self, samples):
-        """把当前帧各轨迹的 Re-ID embedding 放入所有活动验证会话。"""
-        if not samples:
-            return
-        now = time.time()
-        with self._lock:
-            for v in self._pending:
-                if v["status"] != "pending":
-                    continue
-                if now - v["time"] < -WINDOW_BEFORE or now - v["time"] > WINDOW_AFTER:
-                    continue
-                session = self._session_samples.setdefault(v["_db_id"], {})
-                for item in samples:
-                    tid = item.get("track_id")
-                    emb = item.get("embedding")
-                    if emb is None or not np.all(np.isfinite(emb)):
-                        continue
-                    track_state = session.setdefault(tid, {
-                        "samples": [], "zones": [], "sides": [],
-                        "first_ts": item.get("timestamp", now),
-                        "last_ts": item.get("timestamp", now),
-                    })
-                    track_samples = track_state["samples"]
-                    if track_samples and float(np.dot(track_samples[-1], emb)) >= 0.995:
-                        continue
-                    track_samples.append(emb)
-                    track_state["zones"].append(item.get("zone"))
-                    track_state["sides"].append(item.get("side"))
-                    track_state["last_ts"] = item.get("timestamp", now)
-                    if len(track_samples) > 80:
-                        del track_samples[:-80]
-                        del track_state["zones"][:-80]
-                        del track_state["sides"][:-80]
-
-    def on_crossings(self, events):
-        now = time.time()
-        with self._lock:
-            for ev in events:
-                ev["_ts"] = now
-                ev["_bound"] = False
-                self._crossings.append(ev)
-            self._resolve_locked()
-
-    # ---- 关联核心 ----
-    def _resolve_locked(self):
-        now = time.time()
-        for v in self._pending:
-            if v["status"] != "pending":
-                continue
-            if now - v["time"] > WINDOW_AFTER:
-                # 窗口结束后才确认：窗口内必须恰好一个跨越者
-                cands = [c for c in self._crossings
-                         if not c.get("_bound")
-                         and -WINDOW_BEFORE <= (c["_ts"] - v["time"]) <= WINDOW_AFTER]
-                session_cands = self._session_candidates(v)
-                if len(cands) == 0 and len(session_cands) == 1:
-                    cands = [session_cands[0]]
-                if len(cands) == 1:
-                    self._bind_locked(v, cands[0])
-                elif len(cands) > 1 or len(session_cands) > 1:
-                    v["status"] = "ambiguous"
-                    self._finish_locked(v, None, f"窗口内{max(len(cands), len(session_cands))}人跨越，无法确定身份（疑似尾随）")
-                else:
-                    v["status"] = "expired"
-                    self._finish_locked(v, None, "25秒窗口内未发现有效跨越轨迹")
-                continue
-
-
-    def _session_candidates(self, v):
-        session = self._session_samples.get(v["_db_id"], {})
-        candidates = []
-        for tid, state in session.items():
-            zones = [z for z in state["zones"] if z in ("outside", "inside")]
-            sides = [s for s in state["sides"] if s in ("outside", "inside")]
-            if not zones and not sides:
-                continue
-            first = sides[0] if sides else zones[0]
-            last = sides[-1] if sides else zones[-1]
-            crossed = first != last and {first, last} == {"outside", "inside"}
-            if crossed:
-                candidates.append({
-                    "id": None,
-                    "track_id": tid,
-                    "direction": "enter" if last == "inside" else "exit",
-                    "person_id": None,
-                    "person_name": f"Track#{tid}",
-                    "is_stranger": True,
-                    "_session_only": True,
-                })
-        return candidates
-
-    @staticmethod
-    def _direction_ok(v, c):
-        att = v.get("attendance")
-        if att == "checkIn":
-            return c.get("direction") == "enter"
-        if att == "checkOut":
-            return c.get("direction") == "exit"
-        return True
-
-    def _bind_locked(self, v, c):
-        person = (person_db.find_person_by_employee(v["employee_no"])
-                  or person_db.find_person_by_name(v["name"]))
-        if not person:
-            v["status"] = "unknown_person"
-            self._finish_locked(
-                v, c,
-                f"设备人员 {v['name'] or v['employee_no']} 未同步到人脸库")
-            return
-        pid, pname = person["id"], person["name"]
-
-        face_pid = c.get("person_id")
-        face_score = float(c.get("confidence", 0.0) or 0.0) if face_pid else 0.0
-        reid_score = self._track_reid_score(c, pid)
-        # 门禁验证是身份真值；人脸/Re-ID用于一致性与冲突判定
-        fusion_score = 1.0 * 0.55 + min(face_score / 1.0, 1.0) * 0.30 + max(reid_score, 0.0) * 0.15
-        conflict = bool(face_pid and face_pid != pid)
-
-        harvested = False
-        if not conflict:
-            c["_bound"] = True
-            c["person_id"] = pid
-            c["person_name"] = pname
-            c["is_stranger"] = False
-            if c.get("id") is not None:
-                person_db.update_access_record_identity(c["id"], pid, pname)
-            harvested = self._harvest_sample_locked(pid, c) if c.get("id") is not None else False
-            reid_count = self._harvest_reid_session(pid, v, c)
-
-        v["status"] = "conflict" if conflict else "bound"
-        if conflict:
-            detail = f"视觉识别为他人(id={face_pid})，疑似代刷/尾随"
-        else:
-            detail = "绑定成功" + ("+人脸样本" if harvested else "") + (f"+ReID样本{reid_count}" if reid_count else "")
-        v["fusion"] = {
-            "door": 1.0,
-            "face": round(face_score, 3),
-            "reid": round(reid_score, 3),
-            "score": round(fusion_score, 3),
-            "source": "door+face+reid",
-        }
-        self._finish_locked(v, c, detail, person_id=pid)
-
-        if not conflict and self._on_bind:
-            try:
-                self._on_bind({
-                    "person_id": pid,
-                    "name": pname,
-                    "direction": c.get("direction"),
-                    "record_id": c["id"],
-                    "verify_mode": v.get("verify_mode"),
-                    "sample_added": harvested,
-                    "time": time.strftime("%Y-%m-%d %H:%M:%S"),
-                })
-            except Exception as e:
-                print(f"[Correlator] on_bind 回调异常: {e}")
-
-    def _track_reid_score(self, c, person_id):
-        if not self._reid_recognizer or c.get("track_id") is None:
-            return 0.0
-        samples = self._tracker.get_reid_samples(c["track_id"])
-        if not samples:
-            return 0.0
-        scores = []
-        for emb in samples[-10:]:
-            match = self._reid_recognizer.match(emb)
-            if match and match[0] == person_id:
-                scores.append(float(match[2]))
-        return max(scores) if scores else 0.0
-
-    def _harvest_sample_locked(self, person_id, c):
-        if c.get("id") is None:
-            return False
-        info = self._tracker.pop_event_embedding(c["id"])
-        if not info:
-            return False
-        emb, det = info
-        return self._store_sample(
-            person_id, emb, det,
-            photo_path=c.get("face_photo"), source="door_bind")
-
-    def _harvest_reid_session(self, person_id, v, c):
-        """窗口结束后把唯一跨越轨迹的逐帧 Re-ID 样本入库。"""
-        track_id = c.get("track_id")
-        session = self._session_samples.pop(v["_db_id"], {})
-        samples = session.get(track_id, [])
-        if not samples:
-            return 0
-        added = 0
-        for emb in samples:
-            if self._store_sample(person_id, emb, 0.0, source="door_bind", sample_type="reid"):
-                added += 1
-            if added >= MAX_SAMPLES_PER_PERSON:
-                break
-        return added
-
     def _harvest_doorcam_face(self, v):
+        """验证瞬间从门禁机正面抓拍正脸（质量最高，2s 内 5 次采样取最优）"""
         if not self._door_capture:
             return
 
@@ -444,55 +232,26 @@ class VerificationCorrelator:
                 photo_path = None
                 if fjpeg:
                     photo_path = person_db.save_face_photo(pid, fjpeg)
-                if self._store_sample(pid, emb, det,
-                                      photo_path=photo_path, source="door_verify"):
-                    print(f"[Correlator] 门禁机正脸样本: {person['name']} det={det:.2f}")
+                if person_db.store_sample_dedup(
+                        pid, emb, det_score=det,
+                        photo_path=photo_path, source="door_verify",
+                        sample_type="face"):
+                    if self._face_rec:
+                        self._face_rec.invalidate_gallery()
+                    print(f"[DoorEvt] 门禁机正脸样本: {person['name']} det={det:.2f}")
             except Exception as e:
-                print(f"[Correlator] 门禁机抓拍异常: {e}")
+                print(f"[DoorEvt] 门禁机抓拍异常: {e}")
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _store_sample(self, person_id, emb, det, photo_path=None, source="door_bind", sample_type="face"):
-        main = person_db.get_person_by_id(person_id)
-        if sample_type == "face" and main and main["face_embedding"]:
-            ref = np.frombuffer(main["face_embedding"], dtype=np.float32)
-            if ref.size == emb.size and float(np.dot(emb, ref)) >= SAMPLE_DEDUP_SIM:
-                return False
-        for s in person_db.get_face_samples_for_person(person_id, sample_type):
-            old = np.frombuffer(s["embedding"], dtype=np.float32)
-            if old.size == emb.size and float(np.dot(emb, old)) >= SAMPLE_DEDUP_SIM:
-                return False
-        person_db.add_face_sample(
-            person_id, emb.astype(np.float32).tobytes(),
-            source=source, photo_path=photo_path,
-            det_score=det, sample_type=sample_type, max_keep=MAX_SAMPLES_PER_PERSON)
-        print(f"[Correlator] 样本入库({source}): person_id={person_id} det={det:.2f}")
-        return True
-
-    def _finish_locked(self, v, c, detail, person_id=None):
-        v["detail"] = detail
-        person_db.set_door_verification_result(
-            v["_db_id"], v["status"],
-            person_id=person_id,
-            cross_record_id=c["id"] if c else None,
-            detail=detail)
-        self._bindings.append({
-            "time": time.strftime("%H:%M:%S"),
-            "name": v["name"] or v["employee_no"],
-            "status": v["status"],
-            "detail": detail,
-        })
-        print(f"[Correlator] {v['name'] or v['employee_no']}: "
-              f"{v['status']} — {detail}")
-
-    # ---- 调试查询 ----
+    # ---- 调试查询（/api/door/verifications） ----
     def get_recent_verifications(self, limit=20):
         with self._lock:
             out = []
-            for v in list(self._pending)[-limit:]:
+            for v in list(self._records)[-limit:]:
                 out.append({k: x for k, x in v.items() if not k.startswith("_")})
             return out[::-1]
 
     def get_bindings(self, limit=20):
-        with self._lock:
-            return list(self._bindings)[-limit:][::-1]
+        """绑定功能已停用，保留空实现兼容调试接口"""
+        return []

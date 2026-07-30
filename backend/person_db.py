@@ -7,6 +7,14 @@ import sqlite3
 from datetime import datetime, timedelta
 from contextlib import contextmanager
 
+import numpy as np
+
+# 样本去重阈值（余弦相似度）
+SAMPLE_DEDUP_SIM = 0.65
+# 自动来源样本配额（手工注册来源不受此限）
+MAX_AUTO_FACE_SAMPLES = 10
+MAX_AUTO_REID_SAMPLES = 20
+
 DB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 PERSON_DB_PATH = os.path.join(DB_DIR, "personnel.db")
 FACE_DATA_DIR = os.path.join(DB_DIR, "faces")
@@ -161,11 +169,24 @@ def update_person_name(person_id, name):
 
 
 def delete_person(person_id):
-    """删除已知人员"""
+    """删除已知人员（级联清理关联数据）
+
+    - face_samples：删除（人脸/ReID 样本随人销毁）
+    - access_records / door_verifications / stranger_records：
+      person_id 置 NULL 保留历史（记录上的 person_name 快照仍在）
+    """
     with get_person_conn() as conn:
+        n = conn.execute('DELETE FROM face_samples WHERE person_id=?',
+                         (person_id,)).rowcount
+        conn.execute('UPDATE access_records SET person_id=NULL WHERE person_id=?',
+                     (person_id,))
+        conn.execute('UPDATE door_verifications SET person_id=NULL WHERE person_id=?',
+                     (person_id,))
+        conn.execute('UPDATE stranger_records SET identified_as=NULL WHERE identified_as=?',
+                     (person_id,))
         conn.execute('DELETE FROM known_persons WHERE id=?', (person_id,))
         conn.commit()
-        print(f"[PersonDB] Deleted person #{person_id}")
+        print(f"[PersonDB] Deleted person #{person_id} (+{n} samples)")
 
 
 def get_all_known_persons():
@@ -503,6 +524,45 @@ def get_face_samples_for_person(person_id, sample_type="face"):
             'WHERE person_id=? AND sample_type=?',
             (person_id, sample_type)
         ).fetchall()
+
+
+def store_sample_dedup(person_id, embedding, det_score=0.0, source="",
+                       photo_path=None, sample_type="face", max_keep=None):
+    """带去重的样本统一入库入口
+
+    与人员主特征及已有同类样本余弦相似度 >= SAMPLE_DEDUP_SIM 视为重复。
+    自动来源（auto_cross/door_cam）默认使用较小配额，手工注册不限。
+    返回 True=已入库，False=重复丢弃。
+    """
+    emb = np.asarray(embedding, dtype=np.float32)
+    if emb.ndim != 1 or not np.all(np.isfinite(emb)):
+        return False
+
+    if max_keep is None:
+        if source in ("auto_cross", "door_cam", "door_bind", "door_verify"):
+            max_keep = (MAX_AUTO_FACE_SAMPLES if sample_type == "face"
+                        else MAX_AUTO_REID_SAMPLES)
+        else:
+            max_keep = 50
+
+    # 与人员主特征比对（face 类型）
+    if sample_type == "face":
+        main = get_person_by_id(person_id)
+        if main and main["face_embedding"]:
+            ref = np.frombuffer(main["face_embedding"], dtype=np.float32)
+            if ref.size == emb.size and float(np.dot(emb, ref)) >= SAMPLE_DEDUP_SIM:
+                return False
+
+    # 与已有同类样本比对
+    for s in get_face_samples_for_person(person_id, sample_type):
+        old = np.frombuffer(s["embedding"], dtype=np.float32)
+        if old.size == emb.size and float(np.dot(emb, old)) >= SAMPLE_DEDUP_SIM:
+            return False
+
+    add_face_sample(
+        person_id, emb.tobytes(), source=source, photo_path=photo_path,
+        det_score=det_score, sample_type=sample_type, max_keep=max_keep)
+    return True
 
 
 # ============================================================
