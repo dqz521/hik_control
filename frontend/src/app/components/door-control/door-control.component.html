@@ -231,6 +231,37 @@
       </div>
     </div>
 
+    <!-- 今日人员统计卡片 -->
+    <div class="tech-card people-stats-panel">
+      <div class="panel-header">
+        <div class="panel-title">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#00ccff" stroke-width="2">
+            <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/>
+            <circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>
+          </svg>
+          <span>今日人员统计</span>
+        </div>
+      </div>
+      <div class="people-stats-grid">
+        <div class="pstat">
+          <span class="pstat-num enter">{{ dailyPeopleStats.total_enter }}</span>
+          <span class="pstat-label">累计进入</span>
+        </div>
+        <div class="pstat">
+          <span class="pstat-num exit">{{ dailyPeopleStats.total_exit }}</span>
+          <span class="pstat-label">累计离开</span>
+        </div>
+        <div class="pstat">
+          <span class="pstat-num inside">{{ dailyPeopleStats.current_inside }}</span>
+          <span class="pstat-label">在内人数</span>
+        </div>
+        <div class="pstat">
+          <span class="pstat-num peak">{{ dailyPeopleStats.peak_inside }}</span>
+          <span class="pstat-label">今日峰值</span>
+        </div>
+      </div>
+    </div>
+
     <!-- 最近开门记录面板 -->
     <div class="tech-card recent-panel">
       <div class="panel-header">

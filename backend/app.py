@@ -302,6 +302,7 @@ def rtsp_capture_loop():
                 door_state["visual_confidence"] = last_confidence
                 door_state["scores"] = last_scores
                 door_state["is_open"] = last_is_open
+                person_tracker.door_state = door_state  # 注入门状态供计数判断
 
                 # ---- 记录开门事件 ----
                 record_door_event()
@@ -828,6 +829,16 @@ def get_personnel_stats():
         stats = person_db.get_daily_personnel_stats(date)
         inside_count = person_db.get_inside_count()
         stats["current_inside"] = inside_count
+        return jsonify({"code": 0, "data": stats, "message": "success"})
+    except Exception as e:
+        return jsonify({"code": 1, "message": str(e)})
+
+
+@app.route("/api/personnel/daily-stats", methods=["GET"])
+def daily_people_stats():
+    """今日人员统计（累计进入/离开/在内/峰值）"""
+    try:
+        stats = person_db.get_daily_stats_for_frontend()
         return jsonify({"code": 0, "data": stats, "message": "success"})
     except Exception as e:
         return jsonify({"code": 1, "message": str(e)})

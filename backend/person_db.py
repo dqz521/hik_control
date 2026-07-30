@@ -311,6 +311,26 @@ def upsert_daily_personnel_exit():
         conn.commit()
 
 
+# ============================================================
+# 今日人员统计（供前端统计卡）
+# ============================================================
+def get_daily_stats_for_frontend():
+    """返回 {total_enter, total_exit, current_inside, peak_inside}"""
+    today = datetime.now().strftime("%Y-%m-%d")
+    with get_person_conn() as conn:
+        row = conn.execute(
+            'SELECT * FROM daily_personnel WHERE date=?', (today,)
+        ).fetchone()
+        if row:
+            return {
+                "total_enter": row["total_enter"],
+                "total_exit": row["total_exit"],
+                "current_inside": row["current_inside"],
+                "peak_inside": row["peak_inside"],
+            }
+        return {"total_enter": 0, "total_exit": 0, "current_inside": 0, "peak_inside": 0}
+
+
 def get_person_today_stats(person_id):
     """获取某人今日统计"""
     today = datetime.now().strftime("%Y-%m-%d")

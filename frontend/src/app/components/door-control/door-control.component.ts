@@ -1,6 +1,6 @@
 import { Component, OnDestroy, OnInit, AfterViewInit } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
-import { DoorService, DoorStatus, DoorStats, DoorOpenRecord, LiveDetection } from '../../services/door.service';
+import { DoorService, DoorStatus, DoorStats, DoorOpenRecord, LiveDetection, DailyPeopleStats } from '../../services/door.service';
 import { Subscription } from 'rxjs';
 import { Socket } from 'socket.io-client';
 
@@ -58,6 +58,9 @@ export class DoorControlComponent implements OnInit, OnDestroy, AfterViewInit {
   liveFaceUrl: string = '';
   lastFaceSeen: string | null = null;
 
+  // 今日人员统计
+  dailyPeopleStats: DailyPeopleStats = { total_enter: 0, total_exit: 0, current_inside: 0, peak_inside: 0 };
+
   constructor(private doorService: DoorService, private http: HttpClient) {}
 
   ngOnInit(): void {
@@ -71,6 +74,8 @@ export class DoorControlComponent implements OnInit, OnDestroy, AfterViewInit {
     this.loadRecentOpens();
     this.loadLiveDetection();
     setInterval(() => this.loadLiveDetection(), 2000);
+    this.loadDailyPeopleStats();
+    setInterval(() => this.loadDailyPeopleStats(), 3000);
 
     // WebSocket
     this.socketConnection = this.doorService.connectSocket();
@@ -84,6 +89,12 @@ export class DoorControlComponent implements OnInit, OnDestroy, AfterViewInit {
       this.updateChart(data);
       // 统计数据变化时刷新最近开门记录
       this.loadRecentOpens();
+    });
+    // 监听人员进出事件 → 即时更新统计卡片
+    this.socketConnection.on('personnel_update', (data: { inside_count: number }) => {
+      this.dailyPeopleStats.current_inside = data.inside_count;
+      // 立即重新拉取完整统计确保各字段同步
+      this.loadDailyPeopleStats();
     });
 
     this.systemConnected = true;
@@ -135,6 +146,17 @@ export class DoorControlComponent implements OnInit, OnDestroy, AfterViewInit {
             this.liveFaceUrl = this.doorService.getLiveFaceUrl();
             this.lastFaceSeen = res.data.face_last_seen;
           }
+        }
+      }
+    });
+  }
+
+  /** 加载今日人员统计 */
+  loadDailyPeopleStats(): void {
+    this.doorService.getDailyPeopleStats().subscribe({
+      next: (res) => {
+        if (res.code === 0) {
+          this.dailyPeopleStats = res.data;
         }
       }
     });

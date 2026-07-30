@@ -66,6 +66,13 @@ export interface LiveDetection {
   };
 }
 
+export interface DailyPeopleStats {
+  total_enter: number;
+  total_exit: number;
+  current_inside: number;
+  peak_inside: number;
+}
+
 @Injectable({ providedIn: 'root' })
 export class DoorService {
   private socket: Socket;
@@ -153,5 +160,10 @@ export class DoorService {
         this.socket.off('door_state_changed');
       };
     });
+  }
+
+  /** 获取今日人员统计（累计进入/离开/在内/峰值） */
+  getDailyPeopleStats(): Observable<ApiResponse<DailyPeopleStats>> {
+    return this.http.get<ApiResponse<DailyPeopleStats>>('/api/personnel/daily-stats');
   }
 }

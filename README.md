@@ -4,6 +4,8 @@
 
 基于 **Angular 17 + Python Flask + YOLOv8n + YOLO11n-pose + InsightFace**，集成 **玻璃门视觉检测、YOLO 人体追踪门线跨越、YOLO11 17关节人体骨骼姿态、InsightFace 人脸识别、DS-K1T341M 门禁取流与人员同步**。
 
+> **v4.3 (2026-07-29):** [Bugfix] 修复跨越事件被 `visual_detected` 门状态拦截导致统计卡片不更新的问题。`_create_event` 不再检查门视觉状态，跨越事件始终写入数据库并推送到前端统计卡片。前端添加 `personnel_update` WebSocket 监听实现即时刷新。
+>
 > v4.2: GPU 加速全部模型（YOLO + 骨骼 + 人脸），主码流高分辨率推理，实时识别卡（人脸+姓名+姿态+进出推测），四画面可点击放大 Debug，门状态 1s 实时同步，注册下拉选人，候选人 4×4 网格，文字缩放 200%-400%。
 >
 > v4.1: 主码流，YOLO11n-pose 骨骼，四画面合一 Debug，实时识别卡，注册下拉选人，候选人 4×4。

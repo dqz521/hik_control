@@ -83,11 +83,15 @@ class PersonTracker:
         self.track_timeout = 2.0
         self._max_dist = 150
 
-        # 门线参数（顺时针旋转45°，上端缩短）
+        # 门线参数（顺时针旋转45°，上端缩短40% Y跨度：起点 0.20w + 0.4×0.80w = 0.52w）
         self.door_line_ratio = 0.234
         self.door_line_angle = 45
-        self.cross_zone_margin = 0.10
-        self._line_start_x_ratio = 0.20
+        self.cross_zone_margin = 0.05
+        self._line_start_x_ratio = 0.52
+
+        # 跨越判定：新侧需连续确认的帧数 + 同一轨迹两次事件的最小间隔
+        self.cross_confirm_frames = 2
+        self.cross_cooldown = 1.0
 
         # 检测频率
         self.frame_count = 0
@@ -102,6 +106,8 @@ class PersonTracker:
 
         # 人脸识别器（由 app.py 注入）
         self.face_recognizer = None
+        # 门状态引用（由 app.py 注入，{visual_detected: bool, ...}）
+        self.door_state = {"visual_detected": False}
 
         # 最近一次人脸检测结果（供 debug 流使用）
         self._last_face_results = []
@@ -271,6 +277,10 @@ class PersonTracker:
                     "crossed": False,
                     "zone": None,
                     "prev_zone": None,
+                    "side": None,           # 稳定侧: outside/inside（不含 middle）
+                    "pending_side": None,   # 待确认的新侧
+                    "pending_count": 0,     # 新侧连续出现帧数
+                    "last_event_ts": 0.0,   # 上次跨越事件时间（冷却用）
                     "path": deque([centroid], maxlen=60),
                     "color": _PALETTE[tid % len(_PALETTE)],
                     "name": None,
@@ -278,43 +288,72 @@ class PersonTracker:
                 }
 
     def _check_crossings(self, frame_h, frame_w, original_frame=None):
-        """门线跨越判定 + 人脸识别"""
+        """门线跨越判定：稳定侧状态机 + middle 迟滞 + 连续帧确认 + 冷却防抖
+
+        旧逻辑要求 outside→inside 一帧直接跳变，经过 middle 带时 prev_zone
+        被覆盖导致事件被吞。新逻辑只跟踪稳定侧（outside/inside）：
+        稳定侧发生翻转且连续确认 N 帧 → 记为一次跨越。
+        """
         events = []
+        now = time.time()
 
         for tid, track in list(self.tracks.items()):
-            if track["crossed"]:
-                continue
-
             cx, cy = track["centroid"]
             current_zone = self._point_zone(cx, cy, frame_w, frame_h)
-            prev_zone = track.get("prev_zone")
             track["zone"] = current_zone
 
-            if prev_zone and prev_zone != current_zone:
-                if prev_zone == "outside" and current_zone == "inside":
-                    track["crossed"] = True
-                    direction = "enter"
-                elif prev_zone == "inside" and current_zone == "outside":
-                    track["crossed"] = True
-                    direction = "exit"
-                else:
-                    track["prev_zone"] = current_zone
-                    continue
+            # middle 迟滞带：不改变稳定侧，也不计入待确认帧
+            if current_zone == "middle":
+                continue
 
-                track["direction"] = direction
-                event = self._create_event(tid, track, direction, original_frame)
-                if event:
-                    events.append(event)
-                    self.recent_events.append(event)
-                print(f"[Tracker] Track#{tid} {direction}")
+            side = track["side"]
 
-            track["prev_zone"] = current_zone
+            # 首次进入稳定侧：仅记录基线，不算跨越
+            if side is None:
+                track["side"] = current_zone
+                continue
+
+            # 仍在同一稳定侧：清除待确认状态
+            if current_zone == side:
+                track["pending_side"] = None
+                track["pending_count"] = 0
+                continue
+
+            # 到达对侧：需连续 N 帧确认（抗 bbox 抖动）
+            if track["pending_side"] == current_zone:
+                track["pending_count"] += 1
+            else:
+                track["pending_side"] = current_zone
+                track["pending_count"] = 1
+
+            if track["pending_count"] < self.cross_confirm_frames:
+                continue
+
+            # 确认跨越：先更新稳定侧（即使冷却中也要更新，避免状态卡死）
+            track["side"] = current_zone
+            track["pending_side"] = None
+            track["pending_count"] = 0
+
+            # 冷却期：防止在门口徘徊时反复触发
+            if now - track["last_event_ts"] < self.cross_cooldown:
+                continue
+            track["last_event_ts"] = now
+
+            direction = "enter" if current_zone == "inside" else "exit"
+            track["direction"] = direction
+            track["crossed"] = True
+            event = self._create_event(tid, track, direction, original_frame)
+            if event:
+                events.append(event)
+                self.recent_events.append(event)
+            print(f"[Tracker] Track#{tid} {direction} (side flip)")
 
         return events
 
     def _create_event(self, tid, track, direction, original_frame=None):
         """创建进出事件，尝试人脸识别确认身份"""
         now = datetime.now()
+
         person_name = f"人员#{tid}"
         person_id = None
         is_stranger = 1
@@ -726,9 +765,51 @@ class PersonTracker:
     # Pose 骨骼检测
     # ============================================================
     def generate_pose_debug_frame(self, frame):
-        """Debug 流4：YOLO11-pose 人体骨骼"""
+        """Debug 流4：YOLO11-pose 人体骨骼 + 门线人数 + 跨越事件（文字×6）"""
         h, w = frame.shape[:2]
         debug = cv2.addWeighted(frame, 0.4, np.zeros_like(frame), 0.6, 0)
+        # 本面板文字倍率（6x = 基础 2x × P4=3）
+        P4 = 3.0
+
+        # ---- 画实际门线 + 内外人数 ----
+        pt1, pt2 = self._door_line_endpoints(w, h)
+        cv2.line(debug, pt1, pt2, (0, 255, 255), 2, cv2.LINE_AA)
+
+        outside_count = sum(1 for t in self.tracks.values()
+                          if t.get("zone") == "outside")
+        inside_count = sum(1 for t in self.tracks.values()
+                         if t.get("zone") == "inside")
+        middle_count = sum(1 for t in self.tracks.values()
+                         if t.get("zone") == "middle")
+
+        lx = int(5 * P4)  # 左边界
+        # 顶栏：标题 + 内外人数（同一字号，纵向排列）
+        ty = int(15 * P4)  # 第一行基线
+        row_h = int(16 * P4)
+        _dtext(debug, "DEBUG 4: Skeleton + Door Line", (lx, ty), 0.5 * P4, (0, 200, 255))
+        ty += row_h
+        _dtext(debug, f"OUTSIDE: {outside_count}", (lx, ty), 0.5 * P4, (255, 150, 50))
+        ty += row_h
+        _dtext(debug, f"INSIDE:  {inside_count}", (lx, ty), 0.5 * P4, (0, 200, 50))
+        if middle_count > 0:
+            ty += row_h
+            _dtext(debug, f"CROSSING: {middle_count}", (lx, ty), 0.5 * P4, (0, 255, 255))
+
+        # 跨越事件（底部，最近 3 条）
+        recent = list(self.recent_events)[-3:]
+        line_h = int(18 * P4)   # 行高
+        ey = h - int(6 * P4)    # 底边距
+        if recent:
+            _dtext(debug, "Cross events:", (lx, ey - line_h * 3 - int(5 * P4)), 0.4 * P4, (255, 200, 100))
+            for ev in reversed(recent):
+                direction = ev.get("direction", "?")
+                name = ev.get("person_name", "?")
+                ev_color = (0, 255, 100) if direction == "enter" else (0, 100, 255)
+                arrow = "ENTER" if direction == "enter" else "EXIT"
+                _dtext(debug, f"{arrow} {name}", (lx, ey), 0.4 * P4, ev_color)
+                ey -= line_h
+        else:
+            _dtext(debug, "No cross events yet", (lx, ey), 0.4 * P4, (100, 100, 100))
 
         if self._ensure_yolo_pose():
             try:
@@ -750,9 +831,8 @@ class PersonTracker:
                             if conf[j] > 0.3:
                                 cv2.circle(debug, (int(x), int(y)), 3, (0, 255, 255), -1)
             except Exception as e:
-                _dtext(debug, f"Pose error: {e}", (10, h - 10), 0.35, (0, 0, 255))
+                _dtext(debug, f"Pose error: {e}", (lx, h - int(3 * P4)), 0.35 * P4, (0, 0, 255))
 
-        _dtext(debug, "DEBUG 4: YOLO11-Pose Skeleton", (10, 30), 0.5, (0, 200, 255))
         return debug
 
     # ============================================================
