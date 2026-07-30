@@ -20,55 +20,32 @@
       </div>
 
       <div class="camera-viewport">
-        <!-- MJPEG 流模式（实时流或调试画面） -->
         <img *ngIf="streamMode === 'mjpeg'"
              [src]="currentStreamUrl"
              [alt]="showDebug ? '四画面调试' : '监控画面 MJPEG'"
              class="camera-feed" />
-        <!-- 快照轮询模式 -->
         <img *ngIf="streamMode === 'snapshot'"
              [src]="cameraUrl"
              alt="监控画面"
              class="camera-feed"
              (error)="refreshCamera()" />
-        <!-- 扫描线动画 -->
         <div class="scan-line"></div>
-        <!-- 四画面可点击象限（点击放大单面板） -->
         <div class="debug-quadrants" *ngIf="showDebug && debugView === 'combined'">
-          <div class="quadrant q-tl" (click)="openPanel('door')" title="门线检测（点击放大）">
-            <span class="q-label">门线</span>
-          </div>
-          <div class="quadrant q-tr" (click)="openPanel('face')" title="人脸识别（点击放大）">
-            <span class="q-label">人脸</span>
-          </div>
-          <div class="quadrant q-bl" (click)="openPanel('body')" title="人体追踪（点击放大）">
-            <span class="q-label">人体</span>
-          </div>
-          <div class="quadrant q-br" (click)="openPanel('pose')" title="人体骨骼（点击放大）">
-            <span class="q-label">骨骼</span>
-          </div>
+          <div class="quadrant q-tl" (click)="openPanel('door')" title="门线检测（点击放大）"><span class="q-label">门线</span></div>
+          <div class="quadrant q-tr" (click)="openPanel('face')" title="人脸识别（点击放大）"><span class="q-label">人脸</span></div>
+          <div class="quadrant q-bl" (click)="openPanel('body')" title="人体追踪（点击放大）"><span class="q-label">人体</span></div>
+          <div class="quadrant q-br" (click)="openPanel('pose')" title="人体骨骼（点击放大）"><span class="q-label">骨骼</span></div>
         </div>
-        <!-- 单面板返回按钮 -->
-        <button class="debug-back-btn" *ngIf="showDebug && debugView !== 'combined'" (click)="backToCombined()">
-          ← 返回四画面
-        </button>
-        <!-- HUD 叠加层 -->
+        <button class="debug-back-btn" *ngIf="showDebug && debugView !== 'combined'" (click)="backToCombined()">← 返回四画面</button>
         <div class="hud-overlay">
           <div class="hud-corner top-left"></div>
           <div class="hud-corner top-right"></div>
           <div class="hud-corner bottom-left"></div>
           <div class="hud-corner bottom-right"></div>
         </div>
-        <!-- 底部工具栏 -->
         <div class="camera-toolbar">
-          <div class="stream-toggle" (click)="toggleStreamMode()" title="切换流模式">
-            {{ streamMode === 'mjpeg' ? 'MJPEG' : 'SNAP' }}
-          </div>
-          <div class="stream-toggle debug-toggle"
-               [class.active]="showDebug"
-               (click)="toggleDebug()" title="四画面调试：门线|人脸|人体|骨骼">
-            {{ showDebug ? 'DEBUG:ON' : 'DEBUG' }}
-          </div>
+          <div class="stream-toggle" (click)="toggleStreamMode()" title="切换流模式">{{ streamMode === 'mjpeg' ? 'MJPEG' : 'SNAP' }}</div>
+          <div class="stream-toggle debug-toggle" [class.active]="showDebug" (click)="toggleDebug()" title="四画面调试：门线|人脸|人体|骨骼">{{ showDebug ? 'DEBUG:ON' : 'DEBUG' }}</div>
         </div>
       </div>
     </div>
@@ -76,13 +53,104 @@
 
   <!-- 右侧：控制面板区 -->
   <div class="panel-right">
-    <!-- 识别记录浮动卡片（置顶）：人脸+姿态+方向+融合分数（取最近三条） -->
+
+    <!-- 1. 今日人员统计卡片（最上面） -->
+    <div class="tech-card people-stats-panel">
+      <div class="panel-header">
+        <div class="panel-title">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#00ccff" stroke-width="2">
+            <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/>
+            <circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>
+          </svg>
+          <span>今日人员统计</span>
+        </div>
+      </div>
+      <div class="people-stats-grid">
+        <div class="pstat"><span class="pstat-num enter">{{ dailyPeopleStats.total_enter }}</span><span class="pstat-label">累计进入</span></div>
+        <div class="pstat"><span class="pstat-num exit">{{ dailyPeopleStats.total_exit }}</span><span class="pstat-label">累计离开</span></div>
+        <div class="pstat"><span class="pstat-num inside">{{ dailyPeopleStats.current_inside }}</span><span class="pstat-label">在内人数</span></div>
+        <div class="pstat"><span class="pstat-num peak">{{ dailyPeopleStats.peak_inside }}</span><span class="pstat-label">今日峰值</span></div>
+      </div>
+    </div>
+
+    <!-- 2. 第二行并排：门禁状态（左）+ 最近开门记录（右） -->
+    <div class="status-recog-row">
+      <!-- 2a. 门禁状态卡片（左） -->
+      <div class="tech-card status-panel">
+        <div class="panel-header">
+          <div class="panel-title">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#00ccff" stroke-width="2">
+              <rect x="3" y="3" width="18" height="18" rx="2"/>
+              <circle cx="15" cy="12" r="2"/>
+              <line x1="7" y1="12" x2="11" y2="12"/>
+            </svg>
+            <span>门禁状态</span>
+          </div>
+        </div>
+        <div class="door-status-display">
+          <div class="door-indicator" [class.door-open]="visualDetected">
+            <div class="door-icon-container">
+              <div class="door-frame">
+                <div class="door-leaf" [class.open]="visualDetected">
+                  <div class="door-handle" *ngIf="!visualDetected"></div>
+                </div>
+                <div class="status-light" [class.green]="visualDetected" [class.red]="!visualDetected"></div>
+              </div>
+            </div>
+            <div class="door-status-text">
+              <span class="status-label" [class.text-open]="visualDetected">{{ visualDetected ? '门已开启' : '门已关闭' }}</span>
+              <span class="status-id">{{ doorStatus?.door_name || '--' }} | {{ doorStatus?.door_id || '--' }}</span>
+            </div>
+          </div>
+          <div class="last-action" *ngIf="doorStatus?.last_action_time">
+            <span class="action-label">最近操作：</span>
+            <span class="action-value">{{ formatTime(doorStatus?.last_action_time) }}</span>
+          </div>
+          <div class="door-control-inline">
+            <button class="tech-btn btn-open" (click)="openDoor()" [disabled]="loading">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <rect x="3" y="5" width="18" height="14" rx="2"/><line x1="12" y1="5" x2="12" y2="19"/><polyline points="8,12 12,8 16,12"/>
+              </svg>
+              开 门
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 2b. 最近开门记录（右） -->
+      <div class="tech-card recent-panel">
+        <div class="panel-header">
+          <div class="panel-title">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#00ccff" stroke-width="2">
+              <circle cx="12" cy="12" r="10"/><polyline points="12,6 12,12 16,14"/>
+            </svg>
+            <span>最近开门记录</span>
+            <span class="total-badge">累计 {{ totalOpens }} 次</span>
+          </div>
+        </div>
+        <div class="recent-list">
+          <div class="recent-item" *ngFor="let record of recentOpens; let i = index" [style.animationDelay]="i * 0.05 + 's'">
+            <span class="recent-index">#{{ record.id }}</span>
+            <span class="recent-time">{{ record.timestamp }}</span>
+            <span class="recent-conf">{{ (record.confidence * 100).toFixed(0) }}%</span>
+            <button class="btn-snapshot" *ngIf="record.snapshot_path" (click)="viewSnapshot(record)" title="查看开门截图">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21,15 16,10 5,21"/>
+              </svg>
+            </button>
+            <span class="recent-no-snap" *ngIf="!record.snapshot_path">—</span>
+          </div>
+          <div class="recent-empty" *ngIf="recentOpens.length === 0">暂无开门记录</div>
+        </div>
+      </div>
+    </div><!-- /status-recog-row -->
+
+    <!-- 3. 识别记录 -->
     <div class="tech-card recent-recog-panel">
       <div class="panel-header">
         <div class="panel-title">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#00ccff" stroke-width="2">
-            <circle cx="12" cy="8" r="4"/>
-            <path d="M4 22a8 8 0 0 1 16 0"/>
+            <circle cx="12" cy="8" r="4"/><path d="M4 22a8 8 0 0 1 16 0"/>
           </svg>
           <span>识别记录</span>
           <span class="live-ts">最近 3 条</span>
@@ -95,9 +163,7 @@
           <div class="recog-info">
             <div class="recog-name" [class.stranger]="!r.person_id">
               {{ r.name || '陌生人' }}
-              <span class="recog-direction" [class.enter]="r.direction === 'enter'" [class.exit]="r.direction === 'exit'">
-                {{ directionLabelOf(r) }}
-              </span>
+              <span class="recog-direction" [class.enter]="r.direction === 'enter'" [class.exit]="r.direction === 'exit'">{{ directionLabelOf(r) }}</span>
             </div>
             <div class="recog-meta">
               <span>姿态：{{ r.pose_desc || '--' }}<em *ngIf="r.pose_kp_count"> ({{ r.pose_kp_count }}点)</em></span>
@@ -107,100 +173,37 @@
             <div class="recog-score" *ngIf="r.fusion as f">
               <div class="score-row">
                 <span class="score-tag door">门禁</span>
-                <div class="score-bar"><div class="score-fill" [style.width.%]="(f.door || 0) * 100"
-                     [style.background]="scoreColorByValue(f.door || 0)"></div></div>
+                <div class="score-bar"><div class="score-fill" [style.width.%]="(f.door || 0) * 100" [style.background]="scoreColorByValue(f.door || 0)"></div></div>
                 <span class="score-num">{{ ((f.door || 0) * 100).toFixed(0) }}</span>
               </div>
               <div class="score-row">
                 <span class="score-tag face">人脸</span>
-                <div class="score-bar"><div class="score-fill" [style.width.%]="(f.face || 0) * 100"
-                     [style.background]="scoreColorByValue(f.face || 0)"></div></div>
+                <div class="score-bar"><div class="score-fill" [style.width.%]="(f.face || 0) * 100" [style.background]="scoreColorByValue(f.face || 0)"></div></div>
                 <span class="score-num">{{ ((f.face || 0) * 100).toFixed(0) }}</span>
               </div>
               <div class="score-row">
                 <span class="score-tag reid">ReID</span>
-                <div class="score-bar"><div class="score-fill" [style.width.%]="(f.reid || 0) * 100"
-                     [style.background]="scoreColorByValue(f.reid || 0)"></div></div>
+                <div class="score-bar"><div class="score-fill" [style.width.%]="(f.reid || 0) * 100" [style.background]="scoreColorByValue(f.reid || 0)"></div></div>
                 <span class="score-num">{{ ((f.reid || 0) * 100).toFixed(0) }}</span>
+              </div>
+              <div class="score-row">
+                <span class="score-tag pose">骨骼</span>
+                <div class="score-bar"><div class="score-fill" [style.width.%]="(f.pose || 0) * 100" [style.background]="scoreColorByValue(f.pose || 0)"></div></div>
+                <span class="score-num">{{ ((f.pose || 0) * 100).toFixed(0) }}</span>
               </div>
               <div class="score-row total">
                 <span class="score-tag total">融合</span>
-                <div class="score-bar"><div class="score-fill total" [style.width.%]="(f.score || 0) * 100"
-                     [style.background]="scoreColorByValue(f.score || 0)"></div></div>
+                <div class="score-bar"><div class="score-fill total" [style.width.%]="(f.score || 0) * 100" [style.background]="scoreColorByValue(f.score || 0)"></div></div>
                 <span class="score-num total">{{ ((f.score || 0) * 100).toFixed(0) }}</span>
               </div>
             </div>
           </div>
         </div>
       </div>
-      <ng-template #recogEmpty>
-        <div class="recog-empty-tip">暂无识别记录，等待门线跨越或门禁验证</div>
-      </ng-template>
+      <ng-template #recogEmpty><div class="recog-empty-tip">暂无识别记录，等待门线跨越或门禁验证</div></ng-template>
     </div>
 
-    <!-- 门禁状态 + 评分 并排 -->
-    <div class="status-scores-row">
-    <!-- 门禁状态卡片 -->
-    <div class="tech-card status-panel">
-      <div class="panel-header">
-        <div class="panel-title">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#00ccff" stroke-width="2">
-            <rect x="3" y="3" width="18" height="18" rx="2"/>
-            <circle cx="15" cy="12" r="2"/>
-            <line x1="7" y1="12" x2="11" y2="12"/>
-          </svg>
-          <span>门禁状态</span>
-        </div>
-      </div>
-
-      <div class="door-status-display">
-        <!-- 门禁动画指示器（跟随视觉检测状态） -->
-        <div class="door-indicator" [class.door-open]="visualDetected">
-          <div class="door-icon-container">
-            <!-- 门框 -->
-            <div class="door-frame">
-              <!-- 门扇 -->
-              <div class="door-leaf" [class.open]="visualDetected">
-                <div class="door-handle" *ngIf="!visualDetected"></div>
-              </div>
-              <!-- 状态灯 -->
-              <div class="status-light" [class.green]="visualDetected" [class.red]="!visualDetected"></div>
-            </div>
-          </div>
-          <div class="door-status-text">
-            <span class="status-label" [class.text-open]="visualDetected">
-              {{ visualDetected ? '门已开启' : '门已关闭' }}
-            </span>
-            <span class="status-id">{{ doorStatus?.door_name || '--' }} | {{ doorStatus?.door_id || '--' }}</span>
-          </div>
-        </div>
-
-        <!-- 最近操作 -->
-        <div class="last-action" *ngIf="doorStatus?.last_action_time">
-          <span class="action-label">最近操作：</span>
-          <span class="action-value">{{ formatTime(doorStatus?.last_action_time) }}</span>
-        </div>
-
-        <!-- 开门控制（嵌入状态卡） -->
-        <div class="door-control-inline">
-          <button
-            class="tech-btn btn-open"
-            (click)="openDoor()"
-            [disabled]="loading">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <rect x="3" y="5" width="18" height="14" rx="2"/>
-              <line x1="12" y1="5" x2="12" y2="19"/>
-              <polyline points="8,12 12,8 16,12"/>
-            </svg>
-            开 门
-          </button>
-        </div>
-
-        </div>
-    </div>
-    </div><!-- /status-scores-row -->
-
-    <!-- 统计数据面板 -->
+    <!-- 4. 开门统计 -->
     <div class="tech-card stats-panel">
       <div class="panel-header">
         <div class="panel-title">
@@ -216,78 +219,8 @@
           <span class="today-number">{{ todayOpens }}</span>
           <span class="today-unit">次</span>
         </div>
-        <div class="chart-container">
-          <canvas id="weeklyChart"></canvas>
-        </div>
+        <div class="chart-container"><canvas id="weeklyChart"></canvas></div>
         <div class="chart-label">近 7 天趋势</div>
-      </div>
-    </div>
-
-    <!-- 今日人员统计卡片 -->
-    <div class="tech-card people-stats-panel">
-      <div class="panel-header">
-        <div class="panel-title">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#00ccff" stroke-width="2">
-            <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/>
-            <circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>
-          </svg>
-          <span>今日人员统计</span>
-        </div>
-      </div>
-      <div class="people-stats-grid">
-        <div class="pstat">
-          <span class="pstat-num enter">{{ dailyPeopleStats.total_enter }}</span>
-          <span class="pstat-label">累计进入</span>
-        </div>
-        <div class="pstat">
-          <span class="pstat-num exit">{{ dailyPeopleStats.total_exit }}</span>
-          <span class="pstat-label">累计离开</span>
-        </div>
-        <div class="pstat">
-          <span class="pstat-num inside">{{ dailyPeopleStats.current_inside }}</span>
-          <span class="pstat-label">在内人数</span>
-        </div>
-        <div class="pstat">
-          <span class="pstat-num peak">{{ dailyPeopleStats.peak_inside }}</span>
-          <span class="pstat-label">今日峰值</span>
-        </div>
-      </div>
-    </div>
-
-    <!-- 最近开门记录面板 -->
-    <div class="tech-card recent-panel">
-      <div class="panel-header">
-        <div class="panel-title">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#00ccff" stroke-width="2">
-            <circle cx="12" cy="12" r="10"/>
-            <polyline points="12,6 12,12 16,14"/>
-          </svg>
-          <span>最近开门记录</span>
-          <span class="total-badge">累计 {{ totalOpens }} 次</span>
-        </div>
-      </div>
-
-      <div class="recent-list">
-        <div class="recent-item" *ngFor="let record of recentOpens; let i = index"
-             [style.animationDelay]="i * 0.05 + 's'">
-          <span class="recent-index">#{{ record.id }}</span>
-          <span class="recent-time">{{ record.timestamp }}</span>
-          <span class="recent-conf">{{ (record.confidence * 100).toFixed(0) }}%</span>
-          <button class="btn-snapshot"
-                  *ngIf="record.snapshot_path"
-                  (click)="viewSnapshot(record)"
-                  title="查看开门截图">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <rect x="3" y="3" width="18" height="18" rx="2"/>
-              <circle cx="8.5" cy="8.5" r="1.5"/>
-              <polyline points="21,15 16,10 5,21"/>
-            </svg>
-          </button>
-          <span class="recent-no-snap" *ngIf="!record.snapshot_path">—</span>
-        </div>
-        <div class="recent-empty" *ngIf="recentOpens.length === 0">
-          暂无开门记录
-        </div>
       </div>
     </div>
 

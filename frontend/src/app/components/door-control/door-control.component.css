@@ -774,13 +774,17 @@
 .log-item { display: flex; gap: 12px; padding: 5px 16px; font-size: 12px; border-bottom: 1px solid rgba(255,255,255,0.03); }
 .log-time { color: #667788; font-family: monospace; min-width: 70px; }
 
-/* ---- 评分卡片 ---- */
-.status-scores-row {
+/* ---- 门禁状态 + 识别记录 并排 ---- */
+.status-recog-row {
   display: flex;
   gap: 12px;
   align-items: stretch;
 }
-.status-scores-row > .tech-card {
+.status-recog-row > .status-panel {
+  flex: 0 0 42%;
+  min-width: 0;
+}
+.status-recog-row > .recent-panel {
   flex: 1;
   min-width: 0;
 }
@@ -850,13 +854,17 @@
 .log-item { display: flex; gap: 12px; padding: 5px 16px; font-size: 12px; border-bottom: 1px solid rgba(255,255,255,0.03); }
 .log-time { color: #667788; font-family: monospace; min-width: 70px; }
 
-/* ---- 评分卡片 ---- */
-.status-scores-row {
+/* ---- 门禁状态 + 识别记录 并排 ---- */
+.status-recog-row {
   display: flex;
   gap: 12px;
   align-items: stretch;
 }
-.status-scores-row > .tech-card {
+.status-recog-row > .status-panel {
+  flex: 0 0 42%;
+  min-width: 0;
+}
+.status-recog-row > .recent-panel {
   flex: 1;
   min-width: 0;
 }
@@ -970,6 +978,7 @@
 .recog-score .score-tag.door { background: rgba(0, 230, 118, .15); color: var(--success-green); }
 .recog-score .score-tag.face { background: rgba(0, 200, 255, .15); color: var(--accent-cyan); }
 .recog-score .score-tag.reid { background: rgba(255, 183, 77, .15); color: #ffb74d; }
+.recog-score .score-tag.pose { background: rgba(200, 130, 240, .15); color: #c882f0; }
 .recog-score .score-row.total { margin-top: 2px; padding-top: 4px; border-top: 1px solid rgba(0, 200, 255, .1); }
 .recog-score .score-tag.total { background: rgba(0, 200, 255, .2); color: var(--text-accent); font-weight: 700; }
 .recog-score .score-num.total { color: var(--text-accent); font-size: 12px; font-weight: 700; }

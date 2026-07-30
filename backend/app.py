@@ -8,6 +8,7 @@ import io
 import json
 import os
 import random
+import sys
 import threading
 import time
 from collections import defaultdict
@@ -131,8 +132,17 @@ def get_door_stats_data():
         }
 
 # ============================================================
-# 门禁状态管理
+# 识别自动开门配置（识别到指定人员出门时自动触发开门）
 # ============================================================
+AUTO_OPEN_CONFIG = {
+    "enabled": True,
+    "person_ids": [43],   # person_id 列表（43 = 邓钦之）
+    "cooldown": 30,       # 同一人两次自动开门最小间隔（秒）
+    "work_days": [0, 1, 2, 3, 4],   # 工作日：周一~周五
+    "work_start_hour": 8,            # 工作时间 8:00 ~ 18:00
+    "work_end_hour": 18,
+}
+_auto_open_last = {}      # {person_id: timestamp}
 door_state = {
     "door_id": "D001",
     "door_name": "主入口",
@@ -320,6 +330,21 @@ def rtsp_capture_loop():
                 # ---- 人员追踪（YOLO: 960x540 高分辨率推理）----
                 small_frame = cv2.resize(frame, (960, 540))
                 _, pevents = person_tracker.process_frame(small_frame, original_frame=frame)
+                # ==== 自动开门（工作日 8:00~18:00，exit 方向，30s 冷却） ====
+                if AUTO_OPEN_CONFIG.get("enabled"):
+                    now_dt = datetime.now()
+                    wday = now_dt.weekday()
+                    hour = now_dt.hour
+                    if wday in AUTO_OPEN_CONFIG.get("work_days", [0,1,2,3,4]) and \
+                       AUTO_OPEN_CONFIG.get("work_start_hour", 8) <= hour < AUTO_OPEN_CONFIG.get("work_end_hour", 18):
+                        for ev in (pevents or []):
+                            if ev.get("direction") == "exit" and not ev.get("is_stranger") \
+                               and ev.get("person_id") in AUTO_OPEN_CONFIG.get("person_ids", []):
+                                pid = ev["person_id"]
+                                if time.time() - _auto_open_last.get(pid, 0) >= AUTO_OPEN_CONFIG.get("cooldown", 30):
+                                    _auto_open_last[pid] = time.time()
+                                    hik_door_control("open")
+                # ==== 自动开门结束 ====
                 try:
                     # 逐帧填充轨迹 ReID 样本（供跨越高分自举使用）
                     person_tracker.collect_reid_samples(small_frame)

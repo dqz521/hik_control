@@ -297,6 +297,25 @@ correlator.on_verification(v)
                     前端统计/在内人数/识别卡（实时，无25s延迟）
 ```
 
+### 5.6 识别自动开门（v4.8）
+
+识别到指定人员出门时，自动触发门禁 ISAPI 开门。配置在 `app.py` 顶部：
+
+```python
+AUTO_OPEN_CONFIG = {
+    "enabled": True,
+    "person_ids": [43],         # 自动开门人员名单
+    "cooldown": 30,             # 同一人两次开门最小间隔（秒）
+    "work_days": [0,1,2,3,4],   # 工作日：周一~周五
+    "work_start_hour": 8,       # 工作时间 8:00 ~ 18:00
+    "work_end_hour": 18,
+}
+```
+
+触发条件（全部满足）：识别事件 `direction=exit` + 非陌生人 + `person_id` 在名单 + 工作日 + 工作时段 + 冷却通过。
+
+> 架构教训（v4.8）：自动开门逻辑最初包在多层 `try/except` + 函数调用链中，某层抛异常被 `except Exception: pass` 静默吞掉，导致表面一切正常但 `hik_door_control("open")` 从未执行，排查极度困难。最终解法是**5 行内联代码、零 try/except、零函数调用**——扁平化是无声失败的克星。
+
 ---
 
 ## 6. 数据库结构
