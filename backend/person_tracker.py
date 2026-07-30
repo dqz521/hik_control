@@ -245,7 +245,13 @@ class PersonTracker:
             samples.append(emb)
             if len(samples) > 80:
                 del samples[:-80]
-            captured.append((tid, emb))
+            captured.append({
+                "track_id": tid,
+                "embedding": emb,
+                "zone": track.get("zone"),
+                "side": track.get("side"),
+                "timestamp": time.time(),
+            })
         return captured
 
     def _detect_persons(self, frame):
@@ -394,6 +400,7 @@ class PersonTracker:
         face_photo_path = None
         best_embedding = None
         best_det = 0.0
+        identity_source = "unknown"
 
         # 人脸识别
         if original_frame is not None and self.face_recognizer is not None:
@@ -422,6 +429,7 @@ class PersonTracker:
                             person_id, person_name, sim = m
                             is_stranger = 0
                             confidence = sim
+                            identity_source = "face"
                         # 保存人脸截图
                         face_jpeg = self.face_recognizer.crop_face(face_region, bbox)
                         if face_jpeg:
@@ -459,6 +467,8 @@ class PersonTracker:
                 self._event_embeddings[record_id] = (best_embedding, best_det)
                 if len(self._event_embeddings) > 100:
                     self._event_embeddings.pop(next(iter(self._event_embeddings)))
+            track["identity_source"] = identity_source
+            track["identity_score"] = round(float(confidence), 3)
 
             return {
                 "id": record_id,

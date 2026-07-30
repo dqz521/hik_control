@@ -170,7 +170,8 @@ door_capture = DoorCapture(DOOR_DEVICE_CONFIG, face_recognizer)
 
 # 门禁验证轮询 + 验证↔跨越关联绑定
 door_event_poller = DoorEventPoller(DOOR_DEVICE_CONFIG)
-correlator = VerificationCorrelator(person_tracker, door_capture=door_capture)
+correlator = VerificationCorrelator(
+    person_tracker, door_capture=door_capture, reid_recognizer=reid_recognizer)
 
 person_events = []  # 最近的人员进出事件
 person_events_lock = threading.Lock()

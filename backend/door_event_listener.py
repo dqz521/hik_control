@@ -200,9 +200,10 @@ class DoorEventPoller:
 class VerificationCorrelator:
     """门禁验证事件 ↔ 视觉跨越事件关联绑定（自举式身份标注）"""
 
-    def __init__(self, person_tracker, door_capture=None, on_bind=None):
+    def __init__(self, person_tracker, door_capture=None, reid_recognizer=None, on_bind=None):
         self._tracker = person_tracker
         self._door_capture = door_capture
+        self._reid_recognizer = reid_recognizer
         self._on_bind = on_bind
         self._pending = deque(maxlen=50)
         self._crossings = deque(maxlen=50)
@@ -236,15 +237,27 @@ class VerificationCorrelator:
                 if now - v["time"] < -WINDOW_BEFORE or now - v["time"] > WINDOW_AFTER:
                     continue
                 session = self._session_samples.setdefault(v["_db_id"], {})
-                for tid, emb in samples:
+                for item in samples:
+                    tid = item.get("track_id")
+                    emb = item.get("embedding")
                     if emb is None or not np.all(np.isfinite(emb)):
                         continue
-                    track_samples = session.setdefault(tid, [])
+                    track_state = session.setdefault(tid, {
+                        "samples": [], "zones": [], "sides": [],
+                        "first_ts": item.get("timestamp", now),
+                        "last_ts": item.get("timestamp", now),
+                    })
+                    track_samples = track_state["samples"]
                     if track_samples and float(np.dot(track_samples[-1], emb)) >= 0.995:
                         continue
                     track_samples.append(emb)
+                    track_state["zones"].append(item.get("zone"))
+                    track_state["sides"].append(item.get("side"))
+                    track_state["last_ts"] = item.get("timestamp", now)
                     if len(track_samples) > 80:
                         del track_samples[:-80]
+                        del track_state["zones"][:-80]
+                        del track_state["sides"][:-80]
 
     def on_crossings(self, events):
         now = time.time()
@@ -266,16 +279,42 @@ class VerificationCorrelator:
                 cands = [c for c in self._crossings
                          if not c.get("_bound")
                          and -WINDOW_BEFORE <= (c["_ts"] - v["time"]) <= WINDOW_AFTER]
+                session_cands = self._session_candidates(v)
+                if len(cands) == 0 and len(session_cands) == 1:
+                    cands = [session_cands[0]]
                 if len(cands) == 1:
                     self._bind_locked(v, cands[0])
-                elif len(cands) > 1:
+                elif len(cands) > 1 or len(session_cands) > 1:
                     v["status"] = "ambiguous"
-                    self._finish_locked(v, None, f"窗口内{len(cands)}人跨越，无法确定身份（疑似尾随）")
+                    self._finish_locked(v, None, f"窗口内{max(len(cands), len(session_cands))}人跨越，无法确定身份（疑似尾随）")
                 else:
                     v["status"] = "expired"
-                    self._finish_locked(v, None, "25秒窗口内未匹配到跨越")
+                    self._finish_locked(v, None, "25秒窗口内未发现有效跨越轨迹")
                 continue
 
+
+    def _session_candidates(self, v):
+        session = self._session_samples.get(v["_db_id"], {})
+        candidates = []
+        for tid, state in session.items():
+            zones = [z for z in state["zones"] if z in ("outside", "inside")]
+            sides = [s for s in state["sides"] if s in ("outside", "inside")]
+            if not zones and not sides:
+                continue
+            first = sides[0] if sides else zones[0]
+            last = sides[-1] if sides else zones[-1]
+            crossed = first != last and {first, last} == {"outside", "inside"}
+            if crossed:
+                candidates.append({
+                    "id": None,
+                    "track_id": tid,
+                    "direction": "enter" if last == "inside" else "exit",
+                    "person_id": None,
+                    "person_name": f"Track#{tid}",
+                    "is_stranger": True,
+                    "_session_only": True,
+                })
+        return candidates
 
     @staticmethod
     def _direction_ok(v, c):
@@ -298,6 +337,10 @@ class VerificationCorrelator:
         pid, pname = person["id"], person["name"]
 
         face_pid = c.get("person_id")
+        face_score = float(c.get("confidence", 0.0) or 0.0) if face_pid else 0.0
+        reid_score = self._track_reid_score(c, pid)
+        # 门禁验证是身份真值；人脸/Re-ID用于一致性与冲突判定
+        fusion_score = 1.0 * 0.55 + min(face_score / 1.0, 1.0) * 0.30 + max(reid_score, 0.0) * 0.15
         conflict = bool(face_pid and face_pid != pid)
 
         harvested = False
@@ -306,8 +349,9 @@ class VerificationCorrelator:
             c["person_id"] = pid
             c["person_name"] = pname
             c["is_stranger"] = False
-            person_db.update_access_record_identity(c["id"], pid, pname)
-            harvested = self._harvest_sample_locked(pid, c)
+            if c.get("id") is not None:
+                person_db.update_access_record_identity(c["id"], pid, pname)
+            harvested = self._harvest_sample_locked(pid, c) if c.get("id") is not None else False
             reid_count = self._harvest_reid_session(pid, v, c)
 
         v["status"] = "conflict" if conflict else "bound"
@@ -315,6 +359,13 @@ class VerificationCorrelator:
             detail = f"视觉识别为他人(id={face_pid})，疑似代刷/尾随"
         else:
             detail = "绑定成功" + ("+人脸样本" if harvested else "") + (f"+ReID样本{reid_count}" if reid_count else "")
+        v["fusion"] = {
+            "door": 1.0,
+            "face": round(face_score, 3),
+            "reid": round(reid_score, 3),
+            "score": round(fusion_score, 3),
+            "source": "door+face+reid",
+        }
         self._finish_locked(v, c, detail, person_id=pid)
 
         if not conflict and self._on_bind:
@@ -331,7 +382,22 @@ class VerificationCorrelator:
             except Exception as e:
                 print(f"[Correlator] on_bind 回调异常: {e}")
 
+    def _track_reid_score(self, c, person_id):
+        if not self._reid_recognizer or c.get("track_id") is None:
+            return 0.0
+        samples = self._tracker.get_reid_samples(c["track_id"])
+        if not samples:
+            return 0.0
+        scores = []
+        for emb in samples[-10:]:
+            match = self._reid_recognizer.match(emb)
+            if match and match[0] == person_id:
+                scores.append(float(match[2]))
+        return max(scores) if scores else 0.0
+
     def _harvest_sample_locked(self, person_id, c):
+        if c.get("id") is None:
+            return False
         info = self._tracker.pop_event_embedding(c["id"])
         if not info:
             return False
