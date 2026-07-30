@@ -929,7 +929,7 @@
 .debug-back-btn { position: absolute; top: 12px; left: 12px; z-index: 6; background: rgba(0,204,255,0.15); border: 1px solid rgba(0,204,255,0.4); color: var(--accent-cyan); padding: 6px 14px; border-radius: 4px; cursor: pointer; font-size: 12px; backdrop-filter: blur(4px); }
 .debug-back-btn:hover { background: rgba(0,204,255,0.3); }
 
-/* 寮�闂ㄦ寜閽唴宓岄棬绂佺姸鎬佸崱 */
+/* 寮€闂ㄦ寜閽唴宓岄棬绂佺姸鎬佸崱 */
 .door-control-inline { padding: 12px 16px 14px; margin-top: 4px; border-top: 1px solid rgba(0,200,255,0.08); }
 .door-control-inline .btn-open { width: 100%; justify-content: center; font-size: 15px; padding: 10px; }
 
@@ -943,3 +943,26 @@
 .pstat-num.inside { color: var(--accent-cyan); }
 .pstat-num.peak { color: #ffaa00; }
 .pstat-label { font-size: 10px; color: var(--text-secondary); }
+
+/* 浮动识别记录面板 */
+.recent-recog-panel { margin-top: 14px; }
+.recent-recog-panel .live-ts { color: var(--text-secondary); font-size: 11px; }
+.recog-list { display: flex; flex-direction: column; gap: 8px; padding: 4px 14px 14px; }
+.recog-card { display: flex; gap: 12px; align-items: center; background: rgba(0, 30, 60, .35); border: 1px solid rgba(0, 200, 255, .12); border-radius: 6px; padding: 10px 12px; }
+.recog-card:last-child { border-color: rgba(0, 200, 255, .25); }
+.recog-photo { width: 72px; height: 72px; border-radius: 6px; object-fit: cover; border: 1px solid rgba(0, 200, 255, .25); background: #0d1320; flex-shrink: 0; }
+.recog-photo.empty { display: flex; align-items: center; justify-content: center; color: #445566; font-size: 11px; }
+.recog-info { flex: 1; min-width: 0; }
+.recog-info .recog-name { font-size: 14px; font-weight: 700; color: var(--text-accent); display: flex; align-items: center; gap: 8px; }
+.recog-info .recog-name.stranger { color: #ff8a65; }
+.recog-direction { font-size: 11px; font-family: Orbitron, monospace; padding: 2px 7px; border-radius: 3px; background: rgba(0, 200, 255, .12); color: var(--accent-cyan); }
+.recog-direction.enter { background: rgba(0, 230, 118, .15); color: var(--success-green); }
+.recog-direction.exit { background: rgba(255, 100, 68, .15); color: #ff6644; }
+.recog-meta { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 4px; font-size: 11px; color: var(--text-secondary); }
+.recog-meta em { color: var(--accent-cyan); font-style: normal; }
+.recog-time { font-family: Orbitron, monospace; }
+.recog-score { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+.recog-score .score-bar { flex: 1; height: 6px; border-radius: 3px; background: rgba(255,255,255,.06); overflow: hidden; }
+.recog-score .score-fill { height: 100%; border-radius: 3px; transition: width .4s ease, background .4s ease; min-width: 2px; }
+.recog-score .score-num { font-family: Orbitron, monospace; font-size: 12px; color: var(--text-accent); min-width: 38px; text-align: right; }
+.recog-empty-tip { padding: 22px 14px; text-align: center; color: var(--text-secondary); font-size: 12px; }

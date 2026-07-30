@@ -958,6 +958,30 @@ class PersonTracker:
     def get_recent_events(self):
         return list(self.recent_events)
 
+    def get_recent_recognitions(self, limit=3):
+        """最近若干条带人脸+姿态+方向+融合分数的识别记录。"""
+        events = list(self.recent_events)[-limit:][::-1]
+        out = []
+        for ev in events:
+            tid = ev.get("track_id")
+            track = self.tracks.get(tid) if tid is not None else None
+            out.append({
+                "id": ev.get("id"),
+                "track_id": tid,
+                "name": ev.get("person_name") or (track.get("name") if track else None),
+                "person_id": ev.get("person_id") or (track.get("person_id") if track else None),
+                "is_stranger": ev.get("is_stranger", track is None or track.get("person_id") is None),
+                "face_photo": ev.get("face_photo"),
+                "direction": ev.get("direction"),
+                "zone": ev.get("zone"),
+                "pose_desc": track.get("pose_desc") if track else None,
+                "pose_kp_count": track.get("pose_kp_count") if track else 0,
+                "identity_source": track.get("identity_source") if track else "unknown",
+                "identity_score": track.get("identity_score") if track else 0.0,
+                "timestamp": ev.get("timestamp"),
+            })
+        return out
+
     def pop_event_embedding(self, record_id):
         """取出跨越事件缓存的人脸特征（门禁绑定积累样本用），取后删除"""
         return self._event_embeddings.pop(record_id, None)

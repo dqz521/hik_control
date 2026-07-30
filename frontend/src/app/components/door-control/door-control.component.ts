@@ -58,6 +58,23 @@ export class DoorControlComponent implements OnInit, OnDestroy, AfterViewInit {
   liveFaceUrl: string = '';
   lastFaceSeen: string | null = null;
 
+  // 最近识别记录（人脸+姿态+方向+融合分数），按时间倒序
+  recentRecognitions: Array<{
+    id?: number;
+    track_id?: number;
+    name?: string;
+    person_id?: number;
+    is_stranger?: boolean;
+    face_photo?: string;
+    direction?: string | null;
+    zone?: string | null;
+    pose_desc?: string;
+    pose_kp_count?: number;
+    identity_source?: string;
+    identity_score?: number;
+    timestamp?: string;
+  }> = [];
+
   // 今日人员统计
   dailyPeopleStats: DailyPeopleStats = { total_enter: 0, total_exit: 0, current_inside: 0, peak_inside: 0 };
 
@@ -74,6 +91,8 @@ export class DoorControlComponent implements OnInit, OnDestroy, AfterViewInit {
     this.loadRecentOpens();
     this.loadLiveDetection();
     setInterval(() => this.loadLiveDetection(), 2000);
+    this.loadRecentRecognitions();
+    setInterval(() => this.loadRecentRecognitions(), 2500);
     this.loadDailyPeopleStats();
     setInterval(() => this.loadDailyPeopleStats(), 3000);
 
@@ -160,6 +179,52 @@ export class DoorControlComponent implements OnInit, OnDestroy, AfterViewInit {
         }
       }
     });
+  }
+
+  /** 加载最近识别记录（人脸+姿态+方向+融合分数） */
+  loadRecentRecognitions(): void {
+    this.http.get<any>('/api/recognition/recent?limit=3').subscribe({
+      next: (res) => {
+        if (res && res.code === 0 && Array.isArray(res.data)) {
+          this.recentRecognitions = res.data;
+        }
+      }
+    });
+  }
+
+  /** 浮动卡片辅助：构造人脸图 URL */
+  facePhotoUrl(facePhoto: string | null | undefined): string {
+    if (!facePhoto) return '';
+    if (facePhoto.startsWith('http')) return facePhoto;
+    if (facePhoto.startsWith('data/')) {
+      return '/api/recognition/photo?path=' + encodeURIComponent(facePhoto);
+    }
+    return facePhoto;
+  }
+
+  directionLabelOf(r: any): string {
+    if (!r) return '--';
+    if (r.direction === 'enter') return '进入 ↑';
+    if (r.direction === 'exit') return '离开 ↓';
+    if (r.zone === 'outside') return '门外';
+    if (r.zone === 'inside') return '门内';
+    if (r.zone === 'middle') return '穿越中';
+    return '--';
+  }
+
+  identitySourceLabel(s: string | null | undefined): string {
+    switch (s) {
+      case 'door': return '门禁';
+      case 'face': return '人脸';
+      case 'door+face+reid': return '门禁+人脸+ReID';
+      default: return s || '待识别';
+    }
+  }
+
+  scoreColorByValue(v: number): string {
+    if (v >= 0.85) return '#00e676';
+    if (v >= 0.6) return '#ffb74d';
+    return '#ff3d3d';
   }
 
   /** 进出推测文字 */

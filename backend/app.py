@@ -710,6 +710,17 @@ def detection_live():
     return jsonify({"code": 0, "data": data, "message": "success"})
 
 
+@app.route("/api/recognition/recent", methods=["GET"])
+def recognition_recent():
+    """最近若干条人脸+姿态+方向+融合分数识别记录，供第一页浮动展示"""
+    limit = min(request.args.get("limit", 3, type=int), 10)
+    return jsonify({
+        "code": 0,
+        "data": person_tracker.get_recent_recognitions(limit=limit),
+        "message": "success",
+    })
+
+
 @app.route("/api/detection/face.jpg", methods=["GET"])
 def detection_face_jpeg():
     """获取最新检测到的人脸裁剪图"""
@@ -983,17 +994,27 @@ def delete_face(person_id):
 
 @app.route("/api/faces/photo/<int:person_id>", methods=["GET"])
 def get_face_photo(person_id):
-    """获取人员人脸照片"""
-    try:
-        person = person_db.get_person_by_id(person_id)
-        if not person or not person.get("face_photo_path"):
-            return jsonify({"code": 1, "message": "无人脸照片"}), 404
-        photo_path = os.path.join(os.path.dirname(__file__), person["face_photo_path"])
-        if os.path.exists(photo_path):
-            return send_file(photo_path, mimetype="image/jpeg")
-        return jsonify({"code": 1, "message": "照片文件不存在"}), 404
-    except Exception as e:
-        return jsonify({"code": 1, "message": str(e)}), 500
+    """供调试用的人员头像"""
+    person = person_db.get_person_by_id(person_id)
+    if not person or not person.get("face_photo_path"):
+        return jsonify({"code": 1, "message": "无照片"}), 404
+    photo_path = os.path.join(os.path.dirname(__file__), person["face_photo_path"])
+    return send_file(photo_path, mimetype="image/jpeg")
+
+
+@app.route("/api/recognition/photo", methods=["GET"])
+def recognition_photo():
+    """按相对路径返回识别记录对应的人脸照片"""
+    rel = request.args.get("path", "")
+    if not rel or ".." in rel:
+        return jsonify({"code": 1, "message": "非法路径"}), 400
+    full = os.path.normpath(os.path.join(os.path.dirname(__file__), rel))
+    base = os.path.normpath(os.path.join(os.path.dirname(__file__), "data"))
+    if not full.startswith(base):
+        return jsonify({"code": 1, "message": "越界"}), 400
+    if not os.path.isfile(full):
+        return jsonify({"code": 1, "message": "文件不存在"}), 404
+    return send_file(full, mimetype="image/jpeg")
 
 
 @app.route("/api/faces/re-extract", methods=["POST"])
