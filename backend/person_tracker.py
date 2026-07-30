@@ -401,6 +401,8 @@ class PersonTracker:
         best_embedding = None
         best_det = 0.0
         identity_source = "unknown"
+        face_score = 0.0
+        reid_score = 0.0
 
         # 人脸识别
         if original_frame is not None and self.face_recognizer is not None:
@@ -429,6 +431,7 @@ class PersonTracker:
                             person_id, person_name, sim = m
                             is_stranger = 0
                             confidence = sim
+                            face_score = sim
                             identity_source = "face"
                         # 保存人脸截图
                         face_jpeg = self.face_recognizer.crop_face(face_region, bbox)
@@ -469,6 +472,16 @@ class PersonTracker:
                     self._event_embeddings.pop(next(iter(self._event_embeddings)))
             track["identity_source"] = identity_source
             track["identity_score"] = round(float(confidence), 3)
+            reid_score = self._track_reid_max_sim(tid, person_id)
+            door_score = 0.0  # 视觉跨越事件不直接带门禁分数；门禁绑定后由 Correlator 覆盖
+            fusion = {
+                "door": round(door_score, 3),
+                "face": round(face_score, 3),
+                "reid": round(reid_score, 3),
+                "score": round(door_score * 0.55 + min(face_score, 1.0) * 0.30 + max(reid_score, 0.0) * 0.15, 3),
+                "source": identity_source,
+            }
+            track["fusion"] = fusion
 
             return {
                 "id": record_id,
@@ -481,6 +494,7 @@ class PersonTracker:
                 "confidence": round(confidence, 3),
                 "face_photo": face_photo_path,
                 "timestamp": now.strftime("%Y-%m-%d %H:%M:%S"),
+                "fusion": fusion,
             }
         except Exception as e:
             print(f"[Tracker] 事件写入失败: {e}")
@@ -965,6 +979,11 @@ class PersonTracker:
         for ev in events:
             tid = ev.get("track_id")
             track = self.tracks.get(tid) if tid is not None else None
+            fusion = (track.get("fusion") if track else None) or ev.get("fusion") or {
+                "door": 0.0, "face": float(ev.get("confidence", 0.0) or 0.0),
+                "reid": 0.0, "score": float(ev.get("confidence", 0.0) or 0.0),
+                "source": track.get("identity_source") if track else "unknown",
+            }
             out.append({
                 "id": ev.get("id"),
                 "track_id": tid,
@@ -977,10 +996,26 @@ class PersonTracker:
                 "pose_desc": track.get("pose_desc") if track else None,
                 "pose_kp_count": track.get("pose_kp_count") if track else 0,
                 "identity_source": track.get("identity_source") if track else "unknown",
-                "identity_score": track.get("identity_score") if track else 0.0,
+                "identity_score": track.get("identity_score") if track else float(ev.get("confidence", 0.0) or 0.0),
+                "fusion": fusion,
                 "timestamp": ev.get("timestamp"),
             })
         return out
+
+    def _track_reid_max_sim(self, track_id, person_id):
+        """当前轨迹最近 Re-ID 样本与目标 person_id 的最大相似度。"""
+        if person_id is None or self.reid_recognizer is None:
+            return 0.0
+        samples = self.get_reid_samples(track_id)
+        if not samples:
+            return 0.0
+        best = 0.0
+        for emb in samples[-10:]:
+            match = self.reid_recognizer.match(emb)
+            if match and match[0] == person_id:
+                if match[2] > best:
+                    best = float(match[2])
+        return best
 
     def pop_event_embedding(self, record_id):
         """取出跨越事件缓存的人脸特征（门禁绑定积累样本用），取后删除"""

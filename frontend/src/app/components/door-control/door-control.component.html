@@ -76,6 +76,68 @@
 
   <!-- 右侧：控制面板区 -->
   <div class="panel-right">
+    <!-- 识别记录浮动卡片（置顶）：人脸+姿态+方向+融合分数（取最近三条） -->
+    <div class="tech-card recent-recog-panel">
+      <div class="panel-header">
+        <div class="panel-title">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#00ccff" stroke-width="2">
+            <circle cx="12" cy="8" r="4"/>
+            <path d="M4 22a8 8 0 0 1 16 0"/>
+          </svg>
+          <span>识别记录</span>
+          <span class="live-ts">最近 3 条</span>
+        </div>
+      </div>
+      <div class="recog-list" *ngIf="recentRecognitions.length > 0; else recogEmpty">
+        <div class="recog-card" *ngFor="let r of recentRecognitions">
+          <img *ngIf="r.face_photo" [src]="facePhotoUrl(r.face_photo)" class="recog-photo" alt="人脸" />
+          <div *ngIf="!r.face_photo" class="recog-photo empty">--</div>
+          <div class="recog-info">
+            <div class="recog-name" [class.stranger]="!r.person_id">
+              {{ r.name || '陌生人' }}
+              <span class="recog-direction" [class.enter]="r.direction === 'enter'" [class.exit]="r.direction === 'exit'">
+                {{ directionLabelOf(r) }}
+              </span>
+            </div>
+            <div class="recog-meta">
+              <span>姿态：{{ r.pose_desc || '--' }}<em *ngIf="r.pose_kp_count"> ({{ r.pose_kp_count }}点)</em></span>
+              <span>来源：{{ identitySourceLabel(r.identity_source) }}</span>
+              <span class="recog-time">{{ formatTime(r.timestamp) }}</span>
+            </div>
+            <div class="recog-score" *ngIf="r.fusion as f">
+              <div class="score-row">
+                <span class="score-tag door">门禁</span>
+                <div class="score-bar"><div class="score-fill" [style.width.%]="(f.door || 0) * 100"
+                     [style.background]="scoreColorByValue(f.door || 0)"></div></div>
+                <span class="score-num">{{ ((f.door || 0) * 100).toFixed(0) }}</span>
+              </div>
+              <div class="score-row">
+                <span class="score-tag face">人脸</span>
+                <div class="score-bar"><div class="score-fill" [style.width.%]="(f.face || 0) * 100"
+                     [style.background]="scoreColorByValue(f.face || 0)"></div></div>
+                <span class="score-num">{{ ((f.face || 0) * 100).toFixed(0) }}</span>
+              </div>
+              <div class="score-row">
+                <span class="score-tag reid">ReID</span>
+                <div class="score-bar"><div class="score-fill" [style.width.%]="(f.reid || 0) * 100"
+                     [style.background]="scoreColorByValue(f.reid || 0)"></div></div>
+                <span class="score-num">{{ ((f.reid || 0) * 100).toFixed(0) }}</span>
+              </div>
+              <div class="score-row total">
+                <span class="score-tag total">融合</span>
+                <div class="score-bar"><div class="score-fill total" [style.width.%]="(f.score || 0) * 100"
+                     [style.background]="scoreColorByValue(f.score || 0)"></div></div>
+                <span class="score-num total">{{ ((f.score || 0) * 100).toFixed(0) }}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <ng-template #recogEmpty>
+        <div class="recog-empty-tip">暂无识别记录，等待门线跨越或门禁验证</div>
+      </ng-template>
+    </div>
+
     <!-- 门禁状态 + 评分 并排 -->
     <div class="status-scores-row">
     <!-- 门禁状态卡片 -->
@@ -136,104 +198,7 @@
 
         </div>
     </div>
-
-    <!-- 实时识别卡片 -->
-    <div class="tech-card scores-panel">
-      <div class="panel-header">
-        <div class="panel-title">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#00ccff" stroke-width="2">
-            <circle cx="12" cy="8" r="5"/><path d="M20 21a8 8 0 0 0-16 0"/>
-          </svg>
-          <span>实时识别</span>
-          <span class="live-ts" *ngIf="liveDetection?.timestamp">{{ liveDetection?.timestamp }}</span>
-        </div>
-      </div>
-
-      <div class="recog-body">
-        <!-- 人脸照片 -->
-        <div class="recog-face">
-          <img *ngIf="liveDetection?.has_face" [src]="liveFaceUrl" alt="实时人脸" class="recog-face-img" />
-          <div *ngIf="!liveDetection?.has_face" class="recog-face-empty">
-            <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="#334455" stroke-width="1.5">
-              <circle cx="12" cy="8" r="5"/><path d="M20 21a8 8 0 0 0-16 0"/>
-            </svg>
-            <span>无人脸</span>
-          </div>
-        </div>
-
-        <!-- 识别信息 -->
-        <div class="recog-info">
-          <div class="recog-name" [class.stranger]="!liveDetection?.person_id">
-            {{ liveDetection?.name || '未检测' }}
-            <span class="recog-live-tag" [class.live]="liveDetection?.face_live">
-              {{ liveDetection?.face_live ? '● 实时' : (liveDetection?.has_face ? '○ 上次' : '') }}
-            </span>
-          </div>
-          <div class="recog-row">
-            <span class="recog-label">相似度</span>
-            <span class="recog-val">{{ liveDetection?.similarity != null ? (liveDetection?.similarity | percent) : '--' }}</span>
-          </div>
-          <div class="recog-row">
-            <span class="recog-label">姿态</span>
-            <span class="recog-val">{{ liveDetection?.pose_desc || '--' }} <em *ngIf="liveDetection?.pose_kp_count">({{ liveDetection?.pose_kp_count }}点)</em></span>
-          </div>
-          <div class="recog-row">
-            <span class="recog-label">进出</span>
-            <span class="recog-val direction" [class.enter]="liveDetection?.direction === 'enter'" [class.exit]="liveDetection?.direction === 'exit'">
-              {{ directionLabel }}
-            </span>
-          </div>
-          <div class="recog-row" *ngIf="!liveDetection?.face_live && liveDetection?.face_last_seen">
-            <span class="recog-label">识别于</span>
-            <span class="recog-val last-seen">{{ liveDetection?.face_last_seen }}</span>
-          </div>
-        </div>
-      </div>
-    </div>
     </div><!-- /status-scores-row -->
-
-    <!-- 浮动识别记录：人脸+姿态+方向+融合分数（取最近三条） -->
-    <div class="tech-card recent-recog-panel">
-      <div class="panel-header">
-        <div class="panel-title">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#00ccff" stroke-width="2">
-            <circle cx="12" cy="8" r="4"/>
-            <path d="M4 22a8 8 0 0 1 16 0"/>
-          </svg>
-          <span>识别记录</span>
-          <span class="live-ts">最近 3 条</span>
-        </div>
-      </div>
-      <div class="recog-list" *ngIf="recentRecognitions.length > 0; else recogEmpty">
-        <div class="recog-card" *ngFor="let r of recentRecognitions">
-          <img *ngIf="r.face_photo" [src]="facePhotoUrl(r.face_photo)" class="recog-photo" alt="人脸" />
-          <div *ngIf="!r.face_photo" class="recog-photo empty">--</div>
-          <div class="recog-info">
-            <div class="recog-name" [class.stranger]="!r.person_id">
-              {{ r.name || '陌生人' }}
-              <span class="recog-direction" [class.enter]="r.direction === 'enter'" [class.exit]="r.direction === 'exit'">
-                {{ directionLabelOf(r) }}
-              </span>
-            </div>
-            <div class="recog-meta">
-              <span>姿态：{{ r.pose_desc || '--' }}<em *ngIf="r.pose_kp_count"> ({{ r.pose_kp_count }}点)</em></span>
-              <span>来源：{{ identitySourceLabel(r.identity_source) }}</span>
-              <span class="recog-time">{{ formatTime(r.timestamp) }}</span>
-            </div>
-            <div class="recog-score">
-              <div class="score-bar">
-                <div class="score-fill" [style.width.%]="(r.identity_score || 0) * 100"
-                     [style.background]="scoreColorByValue(r.identity_score || 0)"></div>
-              </div>
-              <span class="score-num">{{ ((r.identity_score || 0) * 100).toFixed(0) }}%</span>
-            </div>
-          </div>
-        </div>
-      </div>
-      <ng-template #recogEmpty>
-        <div class="recog-empty-tip">暂无识别记录，等待门线跨越或门禁验证</div>
-      </ng-template>
-    </div>
 
     <!-- 统计数据面板 -->
     <div class="tech-card stats-panel">

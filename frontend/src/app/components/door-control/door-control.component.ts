@@ -72,6 +72,7 @@ export class DoorControlComponent implements OnInit, OnDestroy, AfterViewInit {
     pose_kp_count?: number;
     identity_source?: string;
     identity_score?: number;
+    fusion?: { door: number; face: number; reid: number; score: number; source: string };
     timestamp?: string;
   }> = [];
 

@@ -961,8 +961,17 @@
 .recog-meta { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 4px; font-size: 11px; color: var(--text-secondary); }
 .recog-meta em { color: var(--accent-cyan); font-style: normal; }
 .recog-time { font-family: Orbitron, monospace; }
-.recog-score { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+.recog-score { display: flex; flex-direction: column; gap: 4px; margin-top: 6px; }
+.recog-score .score-row { display: flex; align-items: center; gap: 8px; }
 .recog-score .score-bar { flex: 1; height: 6px; border-radius: 3px; background: rgba(255,255,255,.06); overflow: hidden; }
 .recog-score .score-fill { height: 100%; border-radius: 3px; transition: width .4s ease, background .4s ease; min-width: 2px; }
-.recog-score .score-num { font-family: Orbitron, monospace; font-size: 12px; color: var(--text-accent); min-width: 38px; text-align: right; }
+.recog-score .score-num { font-family: Orbitron, monospace; font-size: 11px; color: var(--text-accent); min-width: 32px; text-align: right; }
+.recog-score .score-tag { font-size: 10px; padding: 1px 6px; border-radius: 3px; min-width: 38px; text-align: center; background: rgba(255,255,255,.06); color: var(--text-secondary); }
+.recog-score .score-tag.door { background: rgba(0, 230, 118, .15); color: var(--success-green); }
+.recog-score .score-tag.face { background: rgba(0, 200, 255, .15); color: var(--accent-cyan); }
+.recog-score .score-tag.reid { background: rgba(255, 183, 77, .15); color: #ffb74d; }
+.recog-score .score-row.total { margin-top: 2px; padding-top: 4px; border-top: 1px solid rgba(0, 200, 255, .1); }
+.recog-score .score-tag.total { background: rgba(0, 200, 255, .2); color: var(--text-accent); font-weight: 700; }
+.recog-score .score-num.total { color: var(--text-accent); font-size: 12px; font-weight: 700; }
+.recog-score .score-fill.total { box-shadow: 0 0 6px rgba(0, 200, 255, .5); }
 .recog-empty-tip { padding: 22px 14px; text-align: center; color: var(--text-secondary); font-size: 12px; }
