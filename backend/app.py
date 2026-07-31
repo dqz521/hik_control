@@ -122,7 +122,7 @@ _reid_body_crops = []        # 最近 N 个人体框截图
 _reid_body_crops_lock = threading.Lock()
 _REID_CROP_DIR = os.path.join(os.path.dirname(__file__), "data", "reid_crops")
 _REID_CROP_MAX = 9           # 前端显示数量
-_REID_CROP_KEEP = 100        # 磁盘最多保留张数
+_REID_CROP_KEEP = 1000       # 磁盘最多保留张数
 
 
 def _capture_door_body_crops(snapshot_bytes):

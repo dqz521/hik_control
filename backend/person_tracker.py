@@ -107,6 +107,7 @@ class PersonTracker:
         # ReID 身份判定阈值：高于 match 阈值(0.55)，仅用于人脸投票失败时的兜底
         # 出门背对/低头场景人脸拿不到，ReID 靠衣着体型定身份（实测同人 0.87+）
         self.reid_id_threshold = 0.65
+        self.reid_id_threshold_exit = 0.55  # 出门时人脸不可见，降低 ReID 阈值
 
         # Pose 骨骼签名：弱身份特征（体型比例），第三级身份票
         self.pose_sample_interval = 10  # 每 N 个处理帧采集一次
@@ -672,12 +673,14 @@ class PersonTracker:
         reid_id_score = 0.0
         if person_id is None and self.reid_recognizer is not None:
             reid_votes = {}  # person_id -> [(sim, name), ...]
-            for emb in self.get_reid_samples(tid)[-10:]:
+            for emb in self.get_reid_samples(tid)[-30:]:
                 try:
                     m = self.reid_recognizer.match(emb)
                 except Exception:
                     continue
-                if m and m[2] >= self.reid_id_threshold:
+                # 出门时降低阈值（人脸不可见）
+                thresh = self.reid_id_threshold_exit if direction == "exit" else self.reid_id_threshold
+                if m and m[2] >= thresh:
                     reid_votes.setdefault(m[0], []).append((m[2], m[1]))
             if reid_votes:
                 win_pid = max(reid_votes, key=lambda p: (
@@ -801,7 +804,7 @@ class PersonTracker:
                     print(f"[Tracker] 自举人脸样本: person_id={person_id} det={face_det:.2f}")
             if self.reid_recognizer is not None:
                 added = 0
-                for emb in self.get_reid_samples(tid)[-10:]:
+                for emb in self.get_reid_samples(tid)[-30:]:
                     # 防污染：该样本更像他人则丢弃
                     m = self.reid_recognizer.match(emb)
                     if m and m[0] != person_id:
