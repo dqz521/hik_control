@@ -1,0 +1,68 @@
+<div class="reid-page">
+  <div class="page-header">
+    <div class="page-title">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#bb88ff" stroke-width="2">
+        <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/>
+        <circle cx="9" cy="7" r="4"/>
+        <path d="M22 21v-2a4 4 0 0 0-3-3.87"/>
+        <path d="M16 3.13a4 4 0 0 1 0 7.75"/>
+      </svg>
+      <span>ReID 关联</span>
+      <span class="count-badge">{{ crops.length }} 帧</span>
+    </div>
+    <button class="tech-btn btn-refresh" (click)="loadCrops()">↻ 刷新</button>
+  </div>
+
+  <div class="hint" *ngIf="crops.length === 0">
+    <p>暂无开门截图人体框。</p>
+    <p>当视觉检测到开门时，会自动从视频流中检测人体并裁剪，供此处关联。</p>
+  </div>
+
+  <!-- 截图网格 -->
+  <div class="crop-grid" *ngIf="crops.length > 0">
+    <div
+      class="crop-card tech-card"
+      *ngFor="let c of crops"
+      [class.selected]="selectedCrop?.id === c.id"
+      [class.associated]="c.associated"
+      (click)="selectCrop(c)"
+    >
+      <div class="crop-img-wrap">
+        <img [src]="getCropUrl(c)" alt="人体截图" />
+        <span class="crop-badge" *ngIf="c.associated">✓</span>
+      </div>
+      <div class="crop-info">
+        <span class="crop-time">{{ formatTime(c.ts) }}</span>
+        <span class="crop-conf">{{ (c.conf * 100).toFixed(0) }}%</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- 关联弹窗 -->
+  <div class="overlay" *ngIf="selectedCrop" (click)="selectedCrop = null"></div>
+  <div class="associate-panel tech-card" *ngIf="selectedCrop">
+    <div class="panel-header">
+      <span>关联人员</span>
+      <button class="tech-btn btn-close" (click)="selectedCrop = null">✕</button>
+    </div>
+    <div class="panel-body">
+      <img [src]="getCropUrl(selectedCrop)" alt="选中截图" class="panel-img" />
+      <select class="form-select" [(ngModel)]="selectedPersonId">
+        <option [ngValue]="null" disabled>选择人员…</option>
+        <option *ngFor="let p of persons" [ngValue]="p.id">{{ p.name }}</option>
+      </select>
+      <button
+        class="tech-btn btn-confirm"
+        [disabled]="!selectedPersonId || loading"
+        (click)="associate()"
+      >
+        {{ loading ? '处理中…' : '确认关联 ReID' }}
+      </button>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div class="toast" *ngIf="toast" [class.ok]="toast.type === 'ok'" [class.err]="toast.type === 'err'">
+    {{ toast.msg }}
+  </div>
+</div>

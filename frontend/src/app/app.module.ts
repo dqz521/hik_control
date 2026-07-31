@@ -9,11 +9,13 @@ import { DoorControlComponent } from './components/door-control/door-control.com
 import { DoorStreamComponent } from './components/door-stream/door-stream.component';
 import { FaceManagementComponent } from './components/face-management/face-management.component';
 import { LogViewerComponent } from './components/log-viewer/log-viewer.component';
+import { ReidLinkComponent } from './components/reid-link/reid-link.component';
 
 const routes: Routes = [
   { path: '', component: DoorControlComponent },
   { path: 'door-stream', component: DoorStreamComponent },
   { path: 'faces', component: FaceManagementComponent },
+  { path: 'reid-link', component: ReidLinkComponent },
   { path: 'logs', component: LogViewerComponent },
   { path: '**', redirectTo: '' }
 ];
@@ -24,7 +26,8 @@ const routes: Routes = [
     DoorControlComponent,
     DoorStreamComponent,
     FaceManagementComponent,
-    LogViewerComponent
+    LogViewerComponent,
+    ReidLinkComponent
   ],
   imports: [
     BrowserModule,

@@ -300,6 +300,30 @@ class PersonTracker:
             print(f"[Tracker] YOLO 推理异常: {e}")
             return []
 
+    # ============================================================
+    # 公开接口：手动 ReID 上传 / 开门截图人体裁剪
+    # ============================================================
+    def detect_persons(self, img):
+        """在任意图片上检测人体，返回裁剪后的 BGR 图像列表（按置信度降序）。
+        用于手动 ReID 上传自动裁剪、开门截图人体框提取等场景。
+        返回: [(crop_bgr, confidence, (x, y, w, h)), ...]"""
+        if not self._ensure_yolo():
+            return []
+        try:
+            results = self._yolo(img, classes=[0], conf=0.4, verbose=False)
+            crops = []
+            for r in results:
+                for box in r.boxes:
+                    x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+                    conf = float(box.conf[0])
+                    crop = img[y1:y2, x1:x2]
+                    if crop.size > 0 and (y2 - y1) >= 60:
+                        crops.append((crop, conf, (x1, y1, x2 - x1, y2 - y1)))
+            return sorted(crops, key=lambda x: x[1], reverse=True)
+        except Exception as e:
+            print(f"[Tracker] detect_persons 异常: {e}")
+            return []
+
     def _update_tracks(self, detected_persons):
         """质心最近邻匹配追踪"""
         now = time.time()

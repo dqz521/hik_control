@@ -96,6 +96,9 @@ def record_door_event():
             if rtsp_frame is not None:
                 snapshot_bytes = rtsp_frame
 
+        # 开门截图人体框缓存（供 ReID 关联页使用）
+        _capture_door_body_crops(snapshot_bytes)
+
         # 写入数据库
         db.insert_door_event("open", confidence, snapshot_bytes)
         db.upsert_daily_stats()
@@ -110,6 +113,60 @@ def record_door_event():
         socketio.emit("door_stats_changed", get_door_stats_data())
         print(f"[STATS] 视觉检测到开门 #{door_stats['today_total']} (今日) [已写入DB]")
     last_visual_state = current_visual
+
+
+# ============================================================
+# 开门截图人体框缓存（供 ReID 关联页使用）
+# ============================================================
+_reid_body_crops = []        # 最近 N 个人体框截图
+_reid_body_crops_lock = threading.Lock()
+_REID_CROP_DIR = os.path.join(os.path.dirname(__file__), "data", "reid_crops")
+_REID_CROP_MAX = 9           # 前端显示数量
+_REID_CROP_KEEP = 100        # 磁盘最多保留张数
+
+
+def _capture_door_body_crops(snapshot_bytes):
+    """开门事件触发时，从原始帧中提取人体框截图"""
+    if not snapshot_bytes:
+        return
+    try:
+        if not person_tracker._ensure_yolo():
+            return
+        nparr = np.frombuffer(snapshot_bytes, np.uint8)
+        img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+        if img is None:
+            return
+        crops = person_tracker.detect_persons(img)
+        if not crops:
+            return
+
+        os.makedirs(_REID_CROP_DIR, exist_ok=True)
+        now = datetime.now()
+        ts = now.strftime("%Y%m%d_%H%M%S_%f")
+
+        with _reid_body_crops_lock:
+            for i, (crop, conf, bbox) in enumerate(crops):
+                fname = f"door_{ts}_{i}.jpg"
+                fpath = os.path.join(_REID_CROP_DIR, fname)
+                _, jpeg = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 85])
+                with open(fpath, "wb") as f:
+                    f.write(jpeg.tobytes())
+                _reid_body_crops.insert(0, {
+                    "id": fname,
+                    "path": f"data/reid_crops/{fname}",
+                    "ts": now.isoformat(),
+                    "conf": round(conf, 2),
+                    "bbox": list(bbox),
+                })
+            # 保留最近 KEEP 条
+            if len(_reid_body_crops) > _REID_CROP_KEEP:
+                for old in _reid_body_crops[_REID_CROP_KEEP:]:
+                    old_path = os.path.join(os.path.dirname(__file__), old["path"])
+                    if os.path.isfile(old_path):
+                        os.remove(old_path)
+                _reid_body_crops = _reid_body_crops[:_REID_CROP_KEEP]
+    except Exception as e:
+        print(f"[ReID] 开门截图人体框提取异常: {e}")
 
 
 def get_door_stats_data():
@@ -1040,8 +1097,20 @@ def register_reid(person_id):
         if not reid_recognizer.ready:
             return jsonify({"code": 0, "message": "ReID 模型未就绪，请稍后重试"})
 
-        # 提取 ReID embedding（全图，不裁剪——用户上传的应该是已裁剪的人体图片）
-        emb = reid_recognizer.embed(img)
+        # YOLO 自动人体检测裁剪：用户可上传全身照，自动检测人体区域
+        crops = person_tracker.detect_persons(img) if person_tracker._ensure_yolo() else []
+        if crops:
+            # 取置信度最高的人体框
+            body_crop, body_conf, body_bbox = crops[0]
+            print(f"[ReID] 手动上传自动检测人体: conf={body_conf:.2f} "
+                  f"bbox={body_bbox}")
+        else:
+            # 未检测到人体，使用原图（可能是用户已手动裁剪）
+            body_crop = img
+            print("[ReID] 手动上传未检测到人体，使用原图")
+
+        # 提取 ReID embedding
+        emb = reid_recognizer.embed(body_crop)
         if emb is None:
             return jsonify({"code": 1, "message": "ReID 特征提取失败"})
 
@@ -1062,6 +1131,86 @@ def register_reid(person_id):
             })
         else:
             return jsonify({"code": 0, "message": "样本与已有样本相似，已跳过（去重）"})
+    except Exception as e:
+        return jsonify({"code": 1, "message": str(e)})
+
+
+@app.route("/api/reid/body-crops", methods=["GET"])
+def get_body_crops():
+    """返回最近 N 个开门截图人体框，供 ReID 关联页使用"""
+    try:
+        limit = request.args.get("limit", _REID_CROP_MAX, type=int)
+        with _reid_body_crops_lock:
+            result = list(_reid_body_crops[:limit])
+        # 标记已关联状态
+        for item in result:
+            item["associated"] = item.get("associated_person_id") is not None
+        return jsonify({"code": 0, "data": result, "message": "success"})
+    except Exception as e:
+        return jsonify({"code": 1, "message": str(e)})
+
+
+@app.route("/api/reid/body-crops/<crop_id>/photo", methods=["GET"])
+def get_body_crop_photo(crop_id):
+    """返回指定人体框截图"""
+    try:
+        fpath = os.path.join(os.path.dirname(__file__), "data", "reid_crops", crop_id)
+        if not os.path.isfile(fpath):
+            return jsonify({"code": 1, "message": "文件不存在"}), 404
+        return send_file(fpath, mimetype="image/jpeg")
+    except Exception as e:
+        return jsonify({"code": 1, "message": str(e)})
+
+
+@app.route("/api/reid/associate", methods=["POST"])
+def associate_body_crop():
+    """将开门截图人体框与已知人员关联 → 提取 ReID → 入库
+
+    JSON body: {"crop_id": "door_20260731_120000.jpg", "person_id": 43}
+    """
+    try:
+        data = request.get_json() or {}
+        crop_id = data.get("crop_id", "")
+        person_id = data.get("person_id", type=int)
+        if not crop_id or not person_id:
+            return jsonify({"code": 1, "message": "缺少 crop_id 或 person_id"})
+
+        # 读取裁剪图
+        fpath = os.path.join(os.path.dirname(__file__), "data", "reid_crops", crop_id)
+        if not os.path.isfile(fpath):
+            return jsonify({"code": 1, "message": f"文件不存在: {crop_id}"}), 404
+
+        img = cv2.imread(fpath)
+        if img is None:
+            return jsonify({"code": 1, "message": "图片读取失败"})
+
+        if not reid_recognizer.ready:
+            return jsonify({"code": 0, "message": "ReID 模型未就绪"})
+
+        emb = reid_recognizer.embed(img)
+        if emb is None:
+            return jsonify({"code": 1, "message": "特征提取失败"})
+
+        stored = person_db.store_sample_dedup(
+            person_id, emb,
+            det_score=0.0,
+            source="manual",
+            sample_type="reid",
+        )
+
+        # 标记已关联
+        with _reid_body_crops_lock:
+            for item in _reid_body_crops:
+                if item["id"] == crop_id:
+                    item["associated_person_id"] = person_id
+                    break
+
+        if stored:
+            person = person_db.get_person_by_id(person_id)
+            name = person.get("name", str(person_id)) if person else str(person_id)
+            return jsonify({"code": 0, "message": f"已关联 {name}"})
+        else:
+            return jsonify({"code": 0, "message": "样本重复，已跳过"})
     except Exception as e:
         return jsonify({"code": 1, "message": str(e)})
 

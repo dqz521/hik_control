@@ -1,0 +1,223 @@
+.reid-page {
+  max-width: 1000px;
+  margin: 0 auto;
+}
+
+.page-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 20px;
+}
+
+.page-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-family: 'Orbitron', 'Microsoft YaHei', sans-serif;
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: 2px;
+  color: #bb88ff;
+}
+
+.count-badge {
+  font-family: 'Orbitron', monospace;
+  font-size: 11px;
+  color: #bb88ff;
+  background: rgba(128, 0, 255, 0.1);
+  padding: 2px 10px;
+  border-radius: 10px;
+}
+
+.btn-refresh {
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.hint {
+  text-align: center;
+  padding: 60px 20px;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 2;
+}
+
+/* 截图网格 */
+.crop-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 12px;
+}
+
+.crop-card {
+  cursor: pointer;
+  overflow: hidden;
+  transition: border-color 0.3s, box-shadow 0.3s;
+  padding: 0;
+}
+
+.crop-card:hover {
+  border-color: rgba(128, 0, 255, 0.4);
+  box-shadow: 0 0 16px rgba(128, 0, 255, 0.15);
+}
+
+.crop-card.selected {
+  border-color: #bb88ff;
+  box-shadow: 0 0 20px rgba(128, 0, 255, 0.25);
+}
+
+.crop-card.associated {
+  opacity: 0.5;
+  pointer-events: none;
+}
+
+.crop-img-wrap {
+  position: relative;
+  height: 200px;
+  background: rgba(0, 0, 0, 0.3);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.crop-img-wrap img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+}
+
+.crop-badge {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  background: rgba(0, 230, 118, 0.8);
+  color: #000;
+  font-size: 12px;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.crop-info {
+  display: flex;
+  justify-content: space-between;
+  padding: 8px 12px;
+  font-size: 11px;
+}
+
+.crop-time {
+  color: var(--text-secondary);
+}
+
+.crop-conf {
+  color: #bb88ff;
+  font-family: 'Orbitron', monospace;
+}
+
+/* 关联弹窗 */
+.overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.5);
+  z-index: 90;
+}
+
+.associate-panel {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 100;
+  width: 380px;
+  padding: 0;
+}
+
+.panel-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border-color);
+  font-size: 14px;
+  color: #bb88ff;
+}
+
+.btn-close {
+  background: none;
+  border: none;
+  color: var(--text-secondary);
+  font-size: 16px;
+  cursor: pointer;
+}
+
+.panel-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+}
+
+.panel-img {
+  max-height: 180px;
+  object-fit: contain;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.3);
+}
+
+.form-select {
+  background: rgba(0, 136, 255, 0.06);
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  color: var(--text-primary);
+  padding: 10px 12px;
+  font-size: 14px;
+  outline: none;
+  cursor: pointer;
+}
+
+.form-select:focus {
+  border-color: #bb88ff;
+}
+
+.btn-confirm {
+  background: rgba(128, 0, 255, 0.12);
+  border-color: rgba(128, 0, 255, 0.3);
+  color: #bb88ff;
+}
+
+.btn-confirm:disabled {
+  opacity: 0.4;
+}
+
+/* Toast */
+.toast {
+  position: fixed;
+  bottom: 30px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 10px 24px;
+  border-radius: 6px;
+  font-size: 13px;
+  z-index: 200;
+  animation: toast-in 0.3s ease;
+}
+
+.toast.ok {
+  background: rgba(0, 230, 118, 0.15);
+  border: 1px solid rgba(0, 230, 118, 0.3);
+  color: var(--success-green);
+}
+
+.toast.err {
+  background: rgba(255, 60, 60, 0.15);
+  border: 1px solid rgba(255, 60, 60, 0.3);
+  color: #ff6655;
+}
+
+@keyframes toast-in {
+  from { opacity: 0; transform: translateX(-50%) translateY(10px); }
+  to { opacity: 1; transform: translateX(-50%) translateY(0); }
+}
