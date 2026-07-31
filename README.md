@@ -9,9 +9,11 @@
 - **人体检测**：YOLOv8n（仅 person 类）
 - **姿态检测**：YOLO11n-pose（COCO 17 关键点）
 - **人脸识别**：InsightFace `buffalo_l`（SCRFD + ArcFace，512 维特征）
-- **行人 ReID**：OSNet x0.5（torchreid）
-- **设备**：摄像头 DS-2CD1345V2（RTSP）、门禁 DS-K1T341M（RTSP + ISAPI）
+- **行人 ReID**：FastReID SBS R50-IBN ONNX（2048 维特征, Market1501 mAP 89.3）
+- **步态识别**：SkeletonGait GREW 权重（待集成）
+- **设备**：摄像头 DS-2CD1345V2（RTSP）、门禁 DS-K1T341M（RTSP + ISAPI）、NVR DS-7908N-R4（192.168.0.29）
 - **数据库**：`backend/data/door_events.db`、`backend/data/personnel.db`
+- **GPU**：NVIDIA RTX 4060 Ti 8GB
 
 > 安全提示：设备 IP/账号/密码目前硬编码在 `backend/app.py` 的配置字典中，生产部署前应改为环境变量。
 
@@ -69,6 +71,33 @@ door_capture    = DoorCapture(DOOR_DEVICE_CONFIG, face_recognizer)
 door_event_poller = DoorEventPoller(DOOR_DEVICE_CONFIG)
 correlator      = VerificationCorrelator(person_tracker,
                     door_capture=door_capture, reid_recognizer=reid_recognizer)
+```
+
+---
+
+## 版本记录
+
+| 版本 | 日期 | 关键变更 |
+|---|---|---|
+| v4.15 | 07-31 | ReID 采样翻倍(10→30帧)、出门阈值降低(0.65→0.55)、reid_crops 保留1000张 |
+| v4.14 | 07-31 | 门禁抓拍关联已知人员、开门截图用原始帧(无HUD)、ReID下拉暗色主题 |
+| v4.13 | 07-31 | Pose 识别禁用(权重归零)、防污染护栏完善 |
+| v4.12 | 07-31 | ReID 关联页、YOLO 自动人体裁剪、开门截图管线 |
+| v4.11 | 07-31 | FastReID SBS R50-IBN ONNX 替换 OSNet x0.5 (mAP 79.8→89.3) |
+| v4.10 | 07-31 | 手动 ReID 上传、reid_recognizer 多模型架构(.pth/.onnx) |
+| v4.9 | 07-31 | 自举防污染：无主脸拦截所有 auto_cross 样本 |
+
+## 微调数据集采集
+
+```text
+D3 通道 (NVR 192.168.0.29:301) RTSP 实时流
+  ↓ cron 定时: 工作日 08:30-09:00 / 17:25-17:35
+  ↓ YOLO 人体检测 + InsightFace 人脸自动标注
+finetune_data/
+  ├── train/person_XX/    自动标注人体框
+  ├── faces/person_XX/    自动标注人脸
+  ├── manual_body/        背面人体框(需人工分类)
+  └── manual_face/        未识别人脸(需人工分类)
 ```
 
 ---
