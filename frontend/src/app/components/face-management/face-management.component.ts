@@ -131,6 +131,29 @@ export class FaceManagementComponent implements OnInit, OnDestroy {
     });
   }
 
+  onReidFileSelect(p: FacePerson, event: Event): void {
+    const input = event.target as HTMLInputElement;
+    if (!input.files || !input.files[0]) return;
+    const file = input.files[0];
+    this.loading = true;
+    this.faceService.registerReid(p.id, file).subscribe({
+      next: (res) => {
+        this.loading = false;
+        if (res.code === 0) {
+          this.showToast(`${p.name} ReID 注册成功`, 'ok');
+          this.loadPersons();
+        } else {
+          this.showToast(res.message, 'err');
+        }
+      },
+      error: () => {
+        this.loading = false;
+        this.showToast('ReID 上传失败', 'err');
+      }
+    });
+    input.value = '';
+  }
+
   reExtract(): void {
     this.loading = true;
     this.faceService.reExtract().subscribe({

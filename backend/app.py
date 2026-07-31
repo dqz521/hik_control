@@ -1011,6 +1011,61 @@ def delete_face(person_id):
         return jsonify({"code": 1, "message": str(e)})
 
 
+@app.route("/api/faces/register-reid/<int:person_id>", methods=["POST"])
+def register_reid(person_id):
+    """手动注册 ReID 样本：上传全身/半身照 → 提取 ReID 特征 → 入库
+
+    支持 multipart/form-data（photo 文件字段）或 JSON（image_base64）。
+    ReID 模型未就绪时返回 code=0 并提示稍后重试。
+    """
+    try:
+        from reid_recognizer import MATCH_THRESHOLD
+
+        # 获取图片
+        if "photo" in request.files:
+            file = request.files["photo"]
+            img_bytes = file.read()
+        elif request.is_json and request.get_json().get("image_base64"):
+            img_bytes = base64.b64decode(request.get_json()["image_base64"])
+        else:
+            return jsonify({"code": 1, "message": "缺少照片（photo 文件或 image_base64）"})
+
+        # 解码图片
+        nparr = np.frombuffer(img_bytes, np.uint8)
+        img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+        if img is None:
+            return jsonify({"code": 1, "message": "图片解码失败"})
+
+        # 检查模型可用
+        if not reid_recognizer.ready:
+            return jsonify({"code": 0, "message": "ReID 模型未就绪，请稍后重试"})
+
+        # 提取 ReID embedding（全图，不裁剪——用户上传的应该是已裁剪的人体图片）
+        emb = reid_recognizer.embed(img)
+        if emb is None:
+            return jsonify({"code": 1, "message": "ReID 特征提取失败"})
+
+        # 去重入库
+        stored = person_db.store_sample_dedup(
+            person_id, emb,
+            det_score=0.0,
+            source="manual",
+            sample_type="reid",
+        )
+        if stored:
+            person = person_db.get_person_by_id(person_id)
+            name = person.get("name", str(person_id)) if person else str(person_id)
+            return jsonify({
+                "code": 0,
+                "data": {"sample_type": "reid", "source": "manual"},
+                "message": f"{name} ReID 样本注册成功",
+            })
+        else:
+            return jsonify({"code": 0, "message": "样本与已有样本相似，已跳过（去重）"})
+    except Exception as e:
+        return jsonify({"code": 1, "message": str(e)})
+
+
 @app.route("/api/faces/photo/<int:person_id>", methods=["GET"])
 def get_face_photo(person_id):
     """供调试用的人员头像"""

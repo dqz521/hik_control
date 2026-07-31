@@ -80,6 +80,10 @@
         <button class="tech-btn btn-sm btn-del-face" *ngIf="p.has_face" (click)="deleteFace(p)" title="删除人脸特征">
           ✕ 人脸
         </button>
+        <label class="tech-btn btn-sm btn-reid" title="上传全身/背影照注册ReID">
+          🚶 ReID
+          <input type="file" accept="image/*" hidden (change)="onReidFileSelect(p, $event)" />
+        </label>
         <button class="tech-btn btn-sm btn-del" (click)="deletePerson(p)" title="删除人员">
           🗑 删除
         </button>

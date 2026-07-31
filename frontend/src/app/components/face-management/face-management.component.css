@@ -215,6 +215,15 @@
   color: #ffaa00;
 }
 
+.btn-reid {
+  background: rgba(128, 0, 255, 0.08);
+  border-color: rgba(128, 0, 255, 0.2);
+  color: #bb88ff;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+}
+
 .btn-del {
   background: rgba(255, 60, 60, 0.06);
   border-color: rgba(255, 60, 60, 0.15);

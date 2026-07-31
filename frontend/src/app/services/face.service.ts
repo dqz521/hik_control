@@ -61,4 +61,11 @@ export class FaceService {
   reExtract(): Observable<ApiResponse<{ updated: number; failed: number }>> {
     return this.http.post<ApiResponse<{ updated: number; failed: number }>>('/api/faces/re-extract', {});
   }
+
+  registerReid(personId: number, file: File): Observable<ApiResponse<null>> {
+    const formData = new FormData();
+    formData.append('person_id', personId.toString());
+    formData.append('photo', file);
+    return this.http.post<ApiResponse<null>>(`/api/faces/register-reid/${personId}`, formData);
+  }
 }
