@@ -257,7 +257,7 @@ correlator.on_verification(v)
 | `door_verifications` | 验证考勤记录（status 恒为 `recorded`） |
 | 前端 | `LiveDetection.person_id`、`FacePerson.id`、识别记录的 `person_id` |
 
-### 5.4 样本自举闭环（v4.5 实时版）
+### 5.4 样本自举闭环（v4.5 实时版 → v4.9 防污染护栏）
 
 三路自动来源，全部由**高分人脸匹配提供身份标签**，不依赖门禁验证窗口：
 
@@ -279,6 +279,13 @@ correlator.on_verification(v)
 ```
 
 **双阈值设计**：0.42 用于显示身份（match），0.55 才允许写入图库（harvest），防止误识别样本滚雪球污染图库。
+
+**v4.9 新增防污染护栏（自举拦截）**：
+- `_harvest_track_samples()` 入库前强制检查 `known_persons.face_embedding`
+- **无主脸特征人员**：拦截所有 `auto_cross` 样本（人脸/ReID/Pose 均不写入）
+- **有主人脸人员**：正常自举人脸+ReID+Pose
+- 设计意图：主人脸是人工确认的身份锚点，无锚点时不允许自动扩展，避免错误标注持续污染图库
+- 已清理历史污染样本：删除无主脸人员的 ReID 20 条、Pose 5 条、无主人脸多样本 26 条
 
 ### 5.5 person_id 全流程图
 
