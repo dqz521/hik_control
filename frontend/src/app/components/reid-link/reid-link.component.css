@@ -182,6 +182,11 @@
   border-color: #bb88ff;
 }
 
+.form-select option {
+  background: #0a0e1a;
+  color: var(--text-primary);
+}
+
 .btn-confirm {
   background: rgba(128, 0, 255, 0.12);
   border-color: rgba(128, 0, 255, 0.3);

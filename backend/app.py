@@ -90,11 +90,11 @@ def record_door_event():
     if current_visual and not last_visual_state:
         confidence = door_state.get("visual_confidence", 0)
 
-        # 抓取当前帧作为开门截图
+        # 抓取当前原始帧（无HUD叠加）作为开门截图
         snapshot_bytes = None
         with rtsp_frame_lock:
-            if rtsp_frame is not None:
-                snapshot_bytes = rtsp_frame
+            if rtsp_raw_jpeg is not None:
+                snapshot_bytes = rtsp_raw_jpeg
 
         # 开门截图人体框缓存（供 ReID 关联页使用）
         _capture_door_body_crops(snapshot_bytes)
@@ -127,6 +127,7 @@ _REID_CROP_KEEP = 100        # 磁盘最多保留张数
 
 def _capture_door_body_crops(snapshot_bytes):
     """开门事件触发时，从原始帧中提取人体框截图"""
+    global _reid_body_crops
     if not snapshot_bytes:
         return
     try:
@@ -167,6 +168,32 @@ def _capture_door_body_crops(snapshot_bytes):
                 _reid_body_crops = _reid_body_crops[:_REID_CROP_KEEP]
     except Exception as e:
         print(f"[ReID] 开门截图人体框提取异常: {e}")
+
+
+def _restore_body_crops_from_disk():
+    """从磁盘恢复 _reid_body_crops 列表（进程重启后调用）"""
+    global _reid_body_crops
+    if not os.path.isdir(_REID_CROP_DIR):
+        return
+    files = sorted(
+        [f for f in os.listdir(_REID_CROP_DIR) if f.endswith(".jpg")],
+        reverse=True
+    )
+    for fname in files[:_REID_CROP_KEEP]:
+        fpath = os.path.join(_REID_CROP_DIR, fname)
+        try:
+            mtime = os.path.getmtime(fpath)
+            from datetime import datetime as dt
+            ts = dt.fromtimestamp(mtime).isoformat()
+        except Exception:
+            ts = ""
+        _reid_body_crops.append({
+            "id": fname,
+            "path": f"data/reid_crops/{fname}",
+            "ts": ts,
+            "conf": 0,
+            "bbox": [],
+        })
 
 
 def get_door_stats_data():
@@ -320,6 +347,7 @@ def hik_check_connection():
 # RTSP 视频流捕获
 # ============================================================
 rtsp_frame = None          # 最新帧（bytes，含HUD叠加）
+rtsp_raw_jpeg = None       # 最新原始帧（bytes，无任何叠加，供开门截图使用）
 rtsp_debug_frame = None    # 调试帧（四画面合一或单面板）
 rtsp_frame_lock = threading.Lock()
 rtsp_connected = False
@@ -364,6 +392,11 @@ def rtsp_capture_loop():
                     break
 
                 detect_frame_counter += 1
+
+                # ---- 保存原始帧（无叠加，供开门截图人体检测使用）----
+                _, raw_jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+                with rtsp_frame_lock:
+                    rtsp_raw_jpeg = raw_jpeg.tobytes()
 
                 # ---- 跳帧：每2帧处理1帧（12.5fps，平衡处理质量与CPU） ----
                 if detect_frame_counter % 2 != 0:
@@ -824,8 +857,9 @@ def get_recent_opens():
         records = db.get_recent_opens(limit)
         return jsonify({"code": 0, "data": records, "message": "success"})
     except Exception as e:
+        import traceback
+        traceback.print_exc()
         return jsonify({"code": 1, "message": str(e)})
-
 
 @app.route("/api/door/snapshot/<int:event_id>", methods=["GET"])
 def get_snapshot(event_id):
@@ -857,8 +891,9 @@ def get_inside_persons():
             "message": "success"
         })
     except Exception as e:
+        import traceback
+        traceback.print_exc()
         return jsonify({"code": 1, "message": str(e)})
-
 
 @app.route("/api/personnel/records", methods=["GET"])
 def get_personnel_records():
@@ -878,8 +913,9 @@ def get_personnel_records():
             "message": "success"
         })
     except Exception as e:
+        import traceback
+        traceback.print_exc()
         return jsonify({"code": 1, "message": str(e)})
-
 
 @app.route("/api/personnel/known", methods=["GET"])
 def get_known_persons():
@@ -888,8 +924,9 @@ def get_known_persons():
         persons = person_db.get_all_known_persons()
         return jsonify({"code": 0, "data": persons, "message": "success"})
     except Exception as e:
+        import traceback
+        traceback.print_exc()
         return jsonify({"code": 1, "message": str(e)})
-
 
 @app.route("/api/personnel/known", methods=["POST"])
 def add_known_person_api():
@@ -904,8 +941,9 @@ def add_known_person_api():
         pid = person_db.add_known_person(name=name, department=department, phone=phone)
         return jsonify({"code": 0, "data": {"id": pid}, "message": "添加成功"})
     except Exception as e:
+        import traceback
+        traceback.print_exc()
         return jsonify({"code": 1, "message": str(e)})
-
 
 @app.route("/api/personnel/known/<int:person_id>", methods=["DELETE"])
 def delete_known_person(person_id):
@@ -914,8 +952,9 @@ def delete_known_person(person_id):
         person_db.delete_person(person_id)
         return jsonify({"code": 0, "message": "删除成功"})
     except Exception as e:
+        import traceback
+        traceback.print_exc()
         return jsonify({"code": 1, "message": str(e)})
-
 @app.route("/api/personnel/known/<int:person_id>", methods=["PUT"])
 def update_person_api(person_id):
     """更新已知人员信息（人工标注）"""
@@ -926,8 +965,9 @@ def update_person_api(person_id):
             person_db.update_person_name(person_id, name)
         return jsonify({"code": 0, "message": "更新成功"})
     except Exception as e:
+        import traceback
+        traceback.print_exc()
         return jsonify({"code": 1, "message": str(e)})
-
 
 @app.route("/api/personnel/stats", methods=["GET"])
 def get_personnel_stats():
@@ -939,8 +979,9 @@ def get_personnel_stats():
         stats["current_inside"] = inside_count
         return jsonify({"code": 0, "data": stats, "message": "success"})
     except Exception as e:
+        import traceback
+        traceback.print_exc()
         return jsonify({"code": 1, "message": str(e)})
-
 
 @app.route("/api/personnel/daily-stats", methods=["GET"])
 def daily_people_stats():
@@ -949,8 +990,9 @@ def daily_people_stats():
         stats = person_db.get_daily_stats_for_frontend()
         return jsonify({"code": 0, "data": stats, "message": "success"})
     except Exception as e:
+        import traceback
+        traceback.print_exc()
         return jsonify({"code": 1, "message": str(e)})
-
 
 @app.route("/api/personnel/person/<int:person_id>/stats", methods=["GET"])
 def get_person_stats_api(person_id):
@@ -959,8 +1001,9 @@ def get_person_stats_api(person_id):
         stats = person_db.get_person_today_stats(person_id)
         return jsonify({"code": 0, "data": stats, "message": "success"})
     except Exception as e:
+        import traceback
+        traceback.print_exc()
         return jsonify({"code": 1, "message": str(e)})
-
 
 @app.route("/api/personnel/tracked", methods=["GET"])
 def get_tracked_persons_api():
@@ -969,8 +1012,9 @@ def get_tracked_persons_api():
         tracked = person_tracker.get_tracked_persons()
         return jsonify({"code": 0, "data": tracked, "message": "success"})
     except Exception as e:
+        import traceback
+        traceback.print_exc()
         return jsonify({"code": 1, "message": str(e)})
-
 
 @app.route("/api/personnel/events", methods=["GET"])
 def get_person_events_api():
@@ -991,8 +1035,9 @@ def get_faces():
         persons = person_db.get_persons_with_faces()
         return jsonify({"code": 0, "data": persons, "message": "success"})
     except Exception as e:
+        import traceback
+        traceback.print_exc()
         return jsonify({"code": 1, "message": str(e)})
-
 
 @app.route("/api/faces/register", methods=["POST"])
 def register_face():
@@ -1032,8 +1077,9 @@ def register_face():
         else:
             return jsonify({"code": 0, "message": "照片已保存，人脸特征待模型就绪后提取"})
     except Exception as e:
+        import traceback
+        traceback.print_exc()
         return jsonify({"code": 1, "message": str(e)})
-
 
 @app.route("/api/faces/capture/<int:person_id>", methods=["POST"])
 def capture_face(person_id):
@@ -1055,8 +1101,9 @@ def capture_face(person_id):
         else:
             return jsonify({"code": 1, "message": msg})
     except Exception as e:
+        import traceback
+        traceback.print_exc()
         return jsonify({"code": 1, "message": str(e)})
-
 
 @app.route("/api/faces/<int:person_id>", methods=["DELETE"])
 def delete_face(person_id):
@@ -1065,8 +1112,9 @@ def delete_face(person_id):
         person_db.update_face_embedding(person_id, None, None)
         return jsonify({"code": 0, "message": "人脸特征已删除"})
     except Exception as e:
+        import traceback
+        traceback.print_exc()
         return jsonify({"code": 1, "message": str(e)})
-
 
 @app.route("/api/faces/register-reid/<int:person_id>", methods=["POST"])
 def register_reid(person_id):
@@ -1132,23 +1180,28 @@ def register_reid(person_id):
         else:
             return jsonify({"code": 0, "message": "样本与已有样本相似，已跳过（去重）"})
     except Exception as e:
+        import traceback
+        traceback.print_exc()
         return jsonify({"code": 1, "message": str(e)})
-
 
 @app.route("/api/reid/body-crops", methods=["GET"])
 def get_body_crops():
     """返回最近 N 个开门截图人体框，供 ReID 关联页使用"""
     try:
+        global _reid_body_crops
         limit = request.args.get("limit", _REID_CROP_MAX, type=int)
         with _reid_body_crops_lock:
+            # 如果内存为空，从磁盘恢复
+            if not _reid_body_crops and os.path.isdir(_REID_CROP_DIR):
+                _restore_body_crops_from_disk()
             result = list(_reid_body_crops[:limit])
-        # 标记已关联状态
         for item in result:
             item["associated"] = item.get("associated_person_id") is not None
         return jsonify({"code": 0, "data": result, "message": "success"})
     except Exception as e:
+        import traceback
+        traceback.print_exc()
         return jsonify({"code": 1, "message": str(e)})
-
 
 @app.route("/api/reid/body-crops/<crop_id>/photo", methods=["GET"])
 def get_body_crop_photo(crop_id):
@@ -1159,8 +1212,9 @@ def get_body_crop_photo(crop_id):
             return jsonify({"code": 1, "message": "文件不存在"}), 404
         return send_file(fpath, mimetype="image/jpeg")
     except Exception as e:
+        import traceback
+        traceback.print_exc()
         return jsonify({"code": 1, "message": str(e)})
-
 
 @app.route("/api/reid/associate", methods=["POST"])
 def associate_body_crop():
@@ -1171,9 +1225,10 @@ def associate_body_crop():
     try:
         data = request.get_json() or {}
         crop_id = data.get("crop_id", "")
-        person_id = data.get("person_id", type=int)
+        person_id = data.get("person_id")
         if not crop_id or not person_id:
             return jsonify({"code": 1, "message": "缺少 crop_id 或 person_id"})
+        person_id = int(person_id)
 
         # 读取裁剪图
         fpath = os.path.join(os.path.dirname(__file__), "data", "reid_crops", crop_id)
@@ -1212,8 +1267,9 @@ def associate_body_crop():
         else:
             return jsonify({"code": 0, "message": "样本重复，已跳过"})
     except Exception as e:
+        import traceback
+        traceback.print_exc()
         return jsonify({"code": 1, "message": str(e)})
-
 
 @app.route("/api/faces/photo/<int:person_id>", methods=["GET"])
 def get_face_photo(person_id):
@@ -1269,8 +1325,9 @@ def re_extract_embeddings():
             "data": {"updated": updated, "failed": failed},
         })
     except Exception as e:
+        import traceback
+        traceback.print_exc()
         return jsonify({"code": 1, "message": str(e)})
-
 
 # ============================================================
 # 门禁取流 API（DS-K1T341M）
@@ -1327,8 +1384,9 @@ def door_capture_enroll():
         ok, msg = door_capture.enroll_candidate(cid, name, department)
         return jsonify({"code": 0 if ok else 1, "message": msg})
     except Exception as e:
+        import traceback
+        traceback.print_exc()
         return jsonify({"code": 1, "message": str(e)})
-
 
 @app.route("/api/door-capture/candidates/<int:cid>", methods=["DELETE"])
 def door_capture_delete_candidate(cid):
@@ -1353,8 +1411,9 @@ def door_capture_pull_persons():
         persons = door_capture.pull_device_persons()
         return jsonify({"code": 0, "data": persons, "message": f"拉取到 {len(persons)} 名人员"})
     except Exception as e:
+        import traceback
+        traceback.print_exc()
         return jsonify({"code": 1, "message": str(e)})
-
 
 @app.route("/api/door-capture/sync-to-facedb", methods=["POST"])
 def door_capture_sync_to_facedb():
@@ -1387,8 +1446,9 @@ def door_capture_sync_to_facedb():
             "data": {"created": created, "skipped": skipped},
         })
     except Exception as e:
+        import traceback
+        traceback.print_exc()
         return jsonify({"code": 1, "message": str(e)})
-
 
 @app.route("/api/door/detector/reset", methods=["POST"])
 def reset_door_detector():
@@ -1449,8 +1509,9 @@ def get_face_samples(person_id):
             "message": "success",
         })
     except Exception as e:
+        import traceback
+        traceback.print_exc()
         return jsonify({"code": 1, "message": str(e)})
-
 
 # ============================================================
 # WebSocket 事件

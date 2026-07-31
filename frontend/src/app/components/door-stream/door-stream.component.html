@@ -84,7 +84,7 @@
               <span class="candidate-enrolled" *ngIf="c.enrolled">✓ {{ c.enrolled_as }}</span>
             </div>
             <div class="candidate-actions" *ngIf="!c.enrolled">
-              <button class="tech-btn btn-sm btn-enroll" (click)="openEnroll(c)">注册</button>
+              <button class="tech-btn btn-sm btn-enroll" (click)="openEnroll(c)">关联</button>
               <button class="tech-btn btn-sm btn-del" (click)="deleteCandidate(c)">✕</button>
             </div>
           </div>
@@ -100,16 +100,16 @@
   <div class="enroll-modal" *ngIf="enrollTarget" (click)="closeEnroll()">
     <div class="enroll-content" (click)="$event.stopPropagation()">
       <div class="enroll-header">
-        <span>注册人脸 #{{ enrollTarget.id }}</span>
+        <span>关联人员 #{{ enrollTarget.id }}</span>
         <button class="enroll-close" (click)="closeEnroll()">✕</button>
       </div>
       <div class="enroll-body">
         <img [src]="getPhotoUrl(enrollTarget)" alt="抓拍照片" class="enroll-photo" />
         <div class="enroll-form">
-          <label>选择人员（未注册人脸）</label>
+          <label>选择人员</label>
           <select [(ngModel)]="enrollNameSelect" (ngModelChange)="onSelectPerson()" class="form-input form-select">
-            <option value="">— 手动输入姓名 —</option>
-            <option *ngFor="let p of unregisteredPersons" [value]="p.name">
+            <option value="">— 选择已知人员 —</option>
+            <option *ngFor="let p of knownPersons" [value]="p.name">
               {{ p.name }}{{ p.department ? ' · ' + p.department : '' }}
             </option>
           </select>
@@ -118,7 +118,7 @@
           <label>部门</label>
           <input [(ngModel)]="enrollDept" placeholder="可选" class="form-input" />
           <button class="tech-btn btn-confirm" (click)="doEnroll()" [disabled]="loading || !enrollName.trim()">
-            确认注册
+            确认关联
           </button>
         </div>
       </div>

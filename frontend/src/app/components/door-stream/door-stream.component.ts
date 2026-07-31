@@ -19,12 +19,12 @@ export class DoorStreamComponent implements OnInit, OnDestroy {
   pulling = false;
   loading = false;
 
-  // 注册表单
+  // 关联表单
   enrollTarget: CaptureCandidate | null = null;
   enrollName = '';
   enrollDept = '';
   enrollNameSelect = '';              // 下拉选择值
-  unregisteredPersons: FacePerson[] = [];  // 未注册人脸的人员
+  knownPersons: FacePerson[] = [];    // 全部已知人员（供关联选择）
 
   toast: { msg: string; type: 'ok' | 'err' } | null = null;
   refreshInterval: any;
@@ -71,26 +71,22 @@ export class DoorStreamComponent implements OnInit, OnDestroy {
     this.enrollName = '';
     this.enrollDept = '';
     this.enrollNameSelect = '';
-    this.loadUnregisteredPersons();
+    this.loadKnownPersons();
   }
 
-  /** 加载未注册人脸的人员（has_embedding=0）*/
-  loadUnregisteredPersons(): void {
+  /** 加载全部已知人员 */
+  loadKnownPersons(): void {
     this.faceSvc.getPersons().subscribe({
       next: (res) => {
-        if (res.code === 0) {
-          this.unregisteredPersons = res.data.filter(p => !p.has_embedding);
-        }
+        if (res.code === 0) this.knownPersons = res.data;
       }
     });
   }
 
   /** 下拉选择人员 */
   onSelectPerson(): void {
-    if (!this.enrollNameSelect) {
-      return;  // 选了"手动输入"
-    }
-    const p = this.unregisteredPersons.find(x => x.name === this.enrollNameSelect);
+    if (!this.enrollNameSelect) return;
+    const p = this.knownPersons.find(x => x.name === this.enrollNameSelect);
     if (p) {
       this.enrollName = p.name;
       this.enrollDept = p.department || '';
