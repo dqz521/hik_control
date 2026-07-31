@@ -752,8 +752,21 @@ class PersonTracker:
             return None
 
     def _harvest_track_samples(self, person_id, tid, face_emb, face_det, photo_path):
-        """跨越事件身份确认后，立即把人脸 + ReID + Pose 签名写入图库（替代原门禁绑定自举）"""
+        """跨越事件身份确认后，立即把人脸 + ReID + Pose 签名写入图库（替代原门禁绑定自举）
+
+        防污染护栏：
+        - 该 person_id 必须在 known_persons 中有主人脸特征，
+          否则不写入 ReID/Pose 样本，避免无主脸人员被错误标注后
+          持续污染图库。
+        - ReID 样本入库前逐条比对：更像他人则丢弃。
+        """
         try:
+            # 检查该人员是否有主人脸特征（防污染护栏）
+            person = person_db.get_person_by_id(person_id)
+            if not person or not person.get("face_embedding"):
+                print(f"[Tracker] 自举拦截: person_id={person_id} 无主脸特征，跳过所有样本自举")
+                return
+
             if face_emb is not None:
                 if person_db.store_sample_dedup(
                         person_id, face_emb, det_score=face_det,
