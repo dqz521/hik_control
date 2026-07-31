@@ -21,7 +21,7 @@ import numpy as np
 import person_db
 
 # ----- 配置 -----
-MODEL_NAME = "osnet_x0_5"           # 模型名称，匹配 models/ 目录下的文件名（不含扩展名）
+MODEL_NAME = "sbs_r50_ibn"           # FastReID SBS R50-IBN (ONNX, 2048-dim, Market mAP 89.3)
 MATCH_THRESHOLD = 0.55              # 余弦相似度匹配阈值
 # -----------------
 
