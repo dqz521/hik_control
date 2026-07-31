@@ -114,8 +114,8 @@ class PersonTracker:
         self.pose_id_threshold = 0.90   # 弱特征用高阈值
 
         # 融合权重（方向相关）：出门时人脸不可见概率高，ReID/Pose 权重上调
-        self.fusion_w_enter = {"face": 0.28, "reid": 0.14, "pose": 0.03}
-        self.fusion_w_exit = {"face": 0.12, "reid": 0.25, "pose": 0.08}
+        self.fusion_w_enter = {"face": 0.28, "reid": 0.14, "pose": 0.0}
+        self.fusion_w_exit = {"face": 0.12, "reid": 0.25, "pose": 0.0}
 
         # 事件
         self.recent_events = deque(maxlen=50)
@@ -690,9 +690,9 @@ class PersonTracker:
                 identity_source = "reid"
                 print(f"[Tracker] Track#{tid} ReID定身份: {person_name} sim={reid_id_score:.2f}")
 
-        # Pose 骨骼签名投票：第三级弱身份票（face/reid 都失败时，靠体型比例）
+        # Pose 骨骼签名：已禁用（v4.12 权重归零）
         pose_id_score = 0.0
-        if person_id is None and track.get("pose_samples"):
+        if False:  # 原: if person_id is None and track.get("pose_samples"):
             pose_gallery = self._pose_gallery()
             if pose_gallery:
                 pose_votes = {}
