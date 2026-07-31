@@ -359,8 +359,9 @@ detect_frame_counter = 0   # 门检测帧计数器
 
 def rtsp_capture_loop():
     """后台线程：持续从 RTSP 流读取帧"""
-    global rtsp_frame, rtsp_debug_frame
+    global rtsp_frame, rtsp_debug_frame, rtsp_raw_jpeg
     global rtsp_connected, rtsp_cap, detect_frame_counter
+    global person_events
 
     rtsp_url = CAMERA_CONFIG["rtsp_main"]  # 主码流 H.264 1440p
 
