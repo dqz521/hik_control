@@ -83,12 +83,20 @@ export class SupervisedTrainingComponent implements OnInit, OnDestroy {
     this.http.get<{ code: number; data: FacePerson[] }>('/api/faces')
       .subscribe({
         next: res => {
-          if (res.code === 0) this.persons = res.data.filter(p => p.has_face > 0);
+          if (res.code !== 0) return;
+          // 显示全部人员（监督页是人工关联，无脸照人员也可选）；
+          // 仅当名单真的变化时才更新，避免重建 DOM 关闭正在展开的下拉
+          const next = res.data;
+          if (JSON.stringify(next.map(p => p.id)) !==
+              JSON.stringify(this.persons.map(p => p.id))) {
+            this.persons = next;
+          }
         }
       });
   }
 
   refresh(): void {
+    this.loadPersons();   // 人员名单跟随轮询刷新（新增人员 2s 内可见）
     this.http.get<{ code: number; data: SupervisedStatus }>('/api/supervised/status')
       .subscribe({
         next: res => {
