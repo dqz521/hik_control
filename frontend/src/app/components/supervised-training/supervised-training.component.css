@@ -92,7 +92,23 @@
   color: #ff5252;
 }
 
-/* 主区域 */
+.guide-line {
+  margin-top: 10px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.6;
+}
+
+.guide-line b {
+  color: #00ccff;
+  font-weight: 700;
+}
+
+.guide-line b.good {
+  color: #4caf50;
+}
+
+/* 主区域：视频缩小，样本面板加宽 */
 .main-area {
   display: flex;
   gap: 12px;
@@ -100,13 +116,13 @@
 }
 
 .video-pane {
-  flex: 1;
-  min-width: 0;
+  flex: 0 1 auto;
+  max-width: 820px;
   padding: 8px;
   display: flex;
   justify-content: center;
   align-items: center;
-  min-height: 400px;
+  min-height: 300px;
 }
 
 .video-img {
@@ -119,7 +135,8 @@
   color: var(--text-secondary);
   font-size: 14px;
   line-height: 2;
-  padding: 80px 20px;
+  padding: 60px 20px;
+  min-width: 500px;
 }
 
 .video-placeholder .sub {
@@ -129,8 +146,8 @@
 
 /* 样本面板 */
 .sample-pane {
-  width: 340px;
-  flex-shrink: 0;
+  flex: 1;
+  min-width: 380px;
   max-height: 80vh;
   overflow-y: auto;
   display: flex;
@@ -153,7 +170,7 @@
 }
 
 .sample-card {
-  padding: 10px;
+  padding: 10px 12px;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -161,22 +178,8 @@
 
 .card-head {
   display: flex;
-  gap: 10px;
-  align-items: center;
-}
-
-.body-img {
-  width: 56px;
-  height: 110px;
-  object-fit: cover;
-  border-radius: 4px;
-  background: #111;
-}
-
-.card-meta {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
+  gap: 12px;
+  align-items: baseline;
 }
 
 .tid {
@@ -190,61 +193,88 @@
   color: var(--text-secondary);
 }
 
-.mod-row {
+/* 三列：人脸 / ReID(大人体框) / 步态 */
+.card-cols {
   display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 4px;
-  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  gap: 14px;
+  align-items: flex-start;
 }
 
-.mod-img {
-  width: 40px;
-  height: 40px;
+.col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  width: 110px;
+  flex-shrink: 0;
+}
+
+.col-reid {
+  flex: 1;
+  width: auto;
+}
+
+.col-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-secondary);
+  letter-spacing: 1px;
+}
+
+.face-img {
+  width: 72px;
+  height: 72px;
   object-fit: cover;
   border-radius: 4px;
   background: #111;
 }
 
-.gait-icon {
+.reid-img {
+  width: 130px;
+  height: 230px;
+  object-fit: cover;
+  border-radius: 4px;
+  background: #111;
+}
+
+.gait-box {
+  width: 72px;
+  height: 72px;
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 20px;
+  font-size: 30px;
+  background: #111;
+  border-radius: 4px;
 }
 
-.mod-info {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-}
-
-.mod-name {
-  font-size: 11px;
-  color: var(--text-secondary);
-}
-
-.mod-sim {
+.sim {
   font-size: 13px;
   font-family: 'Orbitron', monospace;
   color: var(--text-primary);
+  text-align: center;
 }
 
-.mod-sim.hit {
+.sim.hit {
   color: #4caf50;
   font-weight: 700;
+}
+
+.sim-val {
+  font-size: 11px;
+  color: var(--text-secondary);
+  font-family: 'Orbitron', monospace;
 }
 
 .form-select.mini {
   font-size: 12px;
   padding: 4px 6px;
-  width: 88px;
+  width: 96px;
 }
 
 .mini-btn {
   font-size: 12px;
-  padding: 4px 8px;
+  padding: 4px 10px;
 }
 
 .assoc-badge {
