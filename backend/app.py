@@ -1217,6 +1217,26 @@ def delete_face(person_id):
         traceback.print_exc()
         return jsonify({"code": 1, "message": str(e)})
 
+
+@app.route("/api/samples/<int:person_id>/<sample_type>", methods=["DELETE"])
+def delete_person_samples(person_id, sample_type):
+    """删除某人的某类图库样本（v4.22 体征管理）。
+
+    sample_type: face/reid/gait；face 同时清主特征与照片。
+    """
+    try:
+        if sample_type not in ("face", "reid", "gait"):
+            return jsonify({"code": 1, "message": "不支持的样本类型"}), 400
+        n = person_db.delete_samples(person_id, sample_type)
+        if sample_type == "face":
+            face_recognizer.invalidate_gallery()
+        label = {"face": "人脸", "reid": "ReID", "gait": "步态"}[sample_type]
+        return jsonify({"code": 0, "message": f"已删除 {n} 条{label}样本"})
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return jsonify({"code": 1, "message": str(e)})
+
 @app.route("/api/faces/register-reid/<int:person_id>", methods=["POST"])
 def register_reid(person_id):
     """手动注册 ReID 样本：上传全身/半身照 → 提取 ReID 特征 → 入库

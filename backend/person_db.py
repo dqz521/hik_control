@@ -629,13 +629,35 @@ def save_face_photo(person_id, jpeg_bytes):
 
 
 def get_persons_with_faces():
-    """获取所有人员（含人脸注册状态）"""
+    """获取所有人员（含人脸注册状态 + 各模态样本计数）"""
     with get_person_conn() as conn:
         rows = conn.execute(
-            '''SELECT id, name, department, phone, face_photo_path, is_active,
-                      created_at, updated_at,
-                      CASE WHEN face_photo_path IS NOT NULL THEN 1 ELSE 0 END as has_face,
-                      CASE WHEN face_embedding IS NOT NULL THEN 1 ELSE 0 END as has_embedding
-               FROM known_persons ORDER BY name'''
+            '''SELECT k.id, k.name, k.department, k.phone, k.face_photo_path, k.is_active,
+                      k.created_at, k.updated_at,
+                      CASE WHEN k.face_photo_path IS NOT NULL THEN 1 ELSE 0 END as has_face,
+                      CASE WHEN k.face_embedding IS NOT NULL THEN 1 ELSE 0 END as has_embedding,
+                      (SELECT COUNT(*) FROM face_samples s WHERE s.person_id=k.id AND s.sample_type='face') as face_count,
+                      (SELECT COUNT(*) FROM face_samples s WHERE s.person_id=k.id AND s.sample_type='reid') as reid_count,
+                      (SELECT COUNT(*) FROM face_samples s WHERE s.person_id=k.id AND s.sample_type='gait') as gait_count
+               FROM known_persons k ORDER BY k.name'''
         ).fetchall()
         return [dict(r) for r in rows]
+
+
+def delete_samples(person_id, sample_type):
+    """删除某人某类图库样本；face 类型同时清主特征与照片（v4.22）。
+
+    Returns: 删除的样本条数
+    """
+    if sample_type not in ("face", "reid", "gait", "pose"):
+        raise ValueError(f"不支持的样本类型: {sample_type}")
+    with get_person_conn() as conn:
+        n = conn.execute(
+            'DELETE FROM face_samples WHERE person_id=? AND sample_type=?',
+            (person_id, sample_type)).rowcount
+        if sample_type == "face":
+            conn.execute(
+                'UPDATE known_persons SET face_embedding=NULL, face_photo_path=NULL WHERE id=?',
+                (person_id,))
+        conn.commit()
+        return n

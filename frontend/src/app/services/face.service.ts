@@ -11,6 +11,9 @@ export interface FacePerson {
   is_active: number;
   has_face: number;
   has_embedding: number;
+  face_count: number;
+  reid_count: number;
+  gait_count: number;
   created_at: string;
   updated_at: string;
 }
@@ -52,6 +55,10 @@ export class FaceService {
 
   deleteFace(personId: number): Observable<ApiResponse<null>> {
     return this.http.delete<ApiResponse<null>>(`/api/faces/${personId}`);
+  }
+
+  deleteSamples(personId: number, sampleType: 'face' | 'reid' | 'gait'): Observable<ApiResponse<null>> {
+    return this.http.delete<ApiResponse<null>>(`/api/samples/${personId}/${sampleType}`);
   }
 
   getFacePhotoUrl(personId: number): string {

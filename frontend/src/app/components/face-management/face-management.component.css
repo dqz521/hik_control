@@ -177,6 +177,19 @@
   color: var(--text-secondary);
 }
 
+.sample-counts {
+  display: flex;
+  gap: 10px;
+  font-size: 12px;
+  font-family: 'Orbitron', monospace;
+  color: #00ccff;
+  margin-top: 2px;
+}
+
+.sample-counts .zero {
+  color: #445566;
+}
+
 .person-time {
   font-size: 10px;
   color: #445566;

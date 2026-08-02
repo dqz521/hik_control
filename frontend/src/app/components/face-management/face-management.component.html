@@ -6,7 +6,7 @@
         <circle cx="12" cy="8" r="5"/>
         <path d="M20 21a8 8 0 0 0-16 0"/>
       </svg>
-      <span>人脸库管理</span>
+      <span>体征管理</span>
       <span class="count-badge">{{ persons.length }} 人</span>
     </div>
     <div class="header-actions">
@@ -65,6 +65,11 @@
           <span *ngIf="p.department">{{ p.department }}</span>
           <span *ngIf="p.phone">{{ p.phone }}</span>
         </div>
+        <div class="sample-counts">
+          <span [class.zero]="!p.face_count">人脸 {{ p.face_count || 0 }}</span>
+          <span [class.zero]="!p.reid_count">ReID {{ p.reid_count || 0 }}</span>
+          <span [class.zero]="!p.gait_count">步态 {{ p.gait_count || 0 }}</span>
+        </div>
         <div class="person-time">注册: {{ p.created_at.slice(0, 10) }}</div>
       </div>
 
@@ -77,13 +82,22 @@
         <button class="tech-btn btn-sm btn-capture" (click)="captureFace(p)" title="从摄像头捕获人脸">
           🎯 捕获
         </button>
-        <button class="tech-btn btn-sm btn-del-face" *ngIf="p.has_face" (click)="deleteFace(p)" title="删除人脸特征">
-          ✕ 人脸
-        </button>
         <label class="tech-btn btn-sm btn-reid" title="上传全身/背影照注册ReID">
           🚶 ReID
           <input type="file" accept="image/*" hidden (change)="onReidFileSelect(p, $event)" />
         </label>
+        <button class="tech-btn btn-sm btn-del-face" [disabled]="!p.face_count && !p.has_face"
+                (click)="deleteSamples(p, 'face')" title="删除人脸样本与主特征">
+          ✕ 人脸
+        </button>
+        <button class="tech-btn btn-sm btn-del-face" [disabled]="!p.reid_count"
+                (click)="deleteSamples(p, 'reid')" title="删除 ReID 样本">
+          ✕ ReID
+        </button>
+        <button class="tech-btn btn-sm btn-del-face" [disabled]="!p.gait_count"
+                (click)="deleteSamples(p, 'gait')" title="删除步态样本">
+          ✕ 步态
+        </button>
         <button class="tech-btn btn-sm btn-del" (click)="deletePerson(p)" title="删除人员">
           🗑 删除
         </button>

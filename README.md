@@ -44,7 +44,7 @@ app.py / rtsp_capture_loop()          ← 主视频循环线程
 Angular 前端（Flask 托管 dist/browser）
   /             DoorControlComponent   监控面板
   /door-stream  DoorStreamComponent    门禁取流与抓拍注册
-  /faces        FaceManagementComponent 人员与人脸管理
+  /faces        FaceManagementComponent 体征管理（人员+三模态样本计数/删除）
   /reid-link    ReidLinkComponent      ReID 开门截图人工关联
   /gait-link    GaitLinkComponent      出门步态候选人工关联
   /supervised   SupervisedTrainingComponent 监督训练（NVR 回放识别+样本关联）
@@ -84,6 +84,7 @@ correlator      = VerificationCorrelator(door_capture=door_capture, face_recogni
 
 | 版本 | 日期 | 关键变更 |
 |---|---|---|
+| v4.22 | 08-02 | 人脸管理改「体征管理」：卡片显示 人脸/ReID/步态 样本计数，新增三模态删除按钮（DELETE /api/samples/<pid>/<type>，face 同时清主特征） |
 | v4.21 | 08-02 | 步态预处理重写为 OpenGait 官方 skeleton map 管线（KNN 补齐/髋部居中/身高缩放/sigma=8 骨+关节双通道/对齐裁剪），修复特征坍缩（修复前纯噪声余弦 0.8）；实测高位俯视下区分度仍弱（同人 0.89-0.99 vs 跨人 0.93-0.95），gait 身份阈值 0.55→0.97 防误投 |
 | v4.20 | 08-02 | 步态关键点全帧采集（生产 pose_sample_interval 10→1、gait_max_frames 60→150；监督页 pose 每帧采集）——SkeletonGait 官方 all_ordered 全帧率序列，抽稀会破坏时序 |
 | v4.19 | 08-02 | 新增「监督训练」页：NVR 回放直读 + 三模态分数大字标注 + 人脸/ReID/步态样本关联入库；运行日志抑制 Werkzeug GET 请求行 |
@@ -635,6 +636,7 @@ AUTO_OPEN_CONFIG = {
 | 人员 | GET/POST `/api/personnel/known`、PUT/DELETE `/api/personnel/known/<person_id>` | 人员 CRUD |
 | 人员 | GET `/api/personnel/inside|records|stats|daily-stats|tracked|events`、`/api/personnel/person/<person_id>/stats` | 进出与统计 |
 | 人脸 | GET `/api/faces`、POST `/api/faces/register|capture/<person_id>|re-extract`、DELETE `/api/faces/<person_id>`、GET `/api/faces/photo/<person_id>` | 人脸管理 |
+| 体征 | DELETE `/api/samples/<person_id>/<face\|reid\|gait>` | 按模态删除图库样本（v4.22，face 同时清主特征） |
 | 步态 | GET `/api/gait/candidates`、GET `/api/gait/candidates/<id>/photo`、POST `/api/gait/associate` | 出门步态候选/关联 |
 | 监督训练 | POST `/api/supervised/start|stop`、GET `/api/supervised/status|stream|samples`、`/api/supervised/samples/<id>/photo/<kind>`、POST `/api/supervised/associate` | NVR 回放识别+样本关联 |
 | 门禁 | GET `/api/door-capture/stream|status|candidates`、POST `/api/door-capture/enroll|pull-persons|sync-to-facedb`、GET `/api/door/verifications`、`/api/door/face-samples/<person_id>` | 取流/注册/绑定调试 |

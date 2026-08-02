@@ -45,7 +45,7 @@ import { filter } from 'rxjs/operators';
               <circle cx="12" cy="8" r="5"/>
               <path d="M20 21a8 8 0 0 0-16 0"/>
             </svg>
-            人脸管理
+            体征管理
           </a>
           <a class="nav-link" routerLink="/reid-link" routerLinkActive="active">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">

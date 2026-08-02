@@ -131,6 +131,18 @@ export class FaceManagementComponent implements OnInit, OnDestroy {
     });
   }
 
+  deleteSamples(p: FacePerson, type: 'face' | 'reid' | 'gait'): void {
+    const label = { face: '人脸', reid: 'ReID', gait: '步态' }[type];
+    if (!confirm(`确认删除 ${p.name} 的全部${label}样本？`)) return;
+    this.faceService.deleteSamples(p.id, type).subscribe({
+      next: (res) => {
+        this.showToast(res.message || `${label}样本已删除`, res.code === 0 ? 'ok' : 'err');
+        if (res.code === 0) this.loadPersons();
+      },
+      error: () => this.showToast('删除失败', 'err')
+    });
+  }
+
   onReidFileSelect(p: FacePerson, event: Event): void {
     const input = event.target as HTMLInputElement;
     if (!input.files || !input.files[0]) return;
