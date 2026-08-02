@@ -13,7 +13,7 @@ base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # 上传更新的后端文件
 backend_files = ["app.py", "door_capture.py", "person_tracker.py", "person_db.py",
                  "face_recognizer.py", "reid_recognizer.py", "gait_recognizer.py",
-                 "skeleton_gait.py", "door_detector.py", "db.py",
+                 "skeleton_gait.py", "supervised_training.py", "door_detector.py", "db.py",
                  "door_event_listener.py", "requirements.txt"]
 for f in backend_files:
     scp.put(os.path.join(base, "backend", f), f"/opt/hik_control/backend/{f}")

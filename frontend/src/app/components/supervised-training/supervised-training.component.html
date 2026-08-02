@@ -1,0 +1,133 @@
+<div class="sup-page">
+  <!-- 控制条 -->
+  <div class="control-bar tech-card">
+    <div class="page-title">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#00ccff" stroke-width="2">
+        <polygon points="23,7 16,12 23,17"/>
+        <rect x="1" y="5" width="15" height="14" rx="2"/>
+      </svg>
+      <span>监督训练</span>
+      <span class="status-badge" [class.running]="status?.state === 'running'">
+        {{ status?.state === 'running' ? '运行中' : (status?.state === 'idle' ? '空闲' : status?.state) }}
+      </span>
+      <span class="src-desc" *ngIf="status?.source_desc">{{ status?.source_desc }}</span>
+    </div>
+
+    <div class="controls">
+      <div class="quick-group">
+        <button
+          class="tech-btn quick-btn"
+          *ngFor="let q of quickOptions"
+          [disabled]="status?.state === 'running'"
+          (click)="start(q.date, q.window)">
+          {{ q.label }}
+        </button>
+      </div>
+      <div class="custom-group">
+        <input type="date" class="form-select date-input" [(ngModel)]="customDate" />
+        <select class="form-select win-select" [(ngModel)]="customWindow">
+          <option value="morning">早 08:50-09:10</option>
+          <option value="evening">晚 17:28-17:33</option>
+        </select>
+        <button class="tech-btn btn-start" [disabled]="!customDate || status?.state === 'running'"
+                (click)="start(customDate, customWindow)">▶ 开始</button>
+        <button class="tech-btn btn-stop" [disabled]="status?.state !== 'running'"
+                (click)="stop()">■ 停止</button>
+      </div>
+    </div>
+
+    <div class="status-line" *ngIf="status && status.state !== 'idle'">
+      <span>帧 {{ status.frame_idx }}</span>
+      <span>跟踪 {{ status.n_tracks }}</span>
+      <span>样本 {{ status.n_samples }}</span>
+      <span>用时 {{ status.elapsed }}s</span>
+      <span class="err-text" *ngIf="status.error">{{ status.error }}</span>
+    </div>
+  </div>
+
+  <div class="main-area">
+    <!-- 视频 -->
+    <div class="video-pane tech-card">
+      <img *ngIf="status?.state === 'running' || (status?.n_samples ?? 0) > 0"
+           [src]="streamUrl" class="video-img" alt="监督训练画面" />
+      <div class="video-placeholder" *ngIf="status?.state !== 'running' && (status?.n_samples ?? 0) === 0">
+        <p>选择上方时段开始拉取 NVR 回放</p>
+        <p class="sub">画面将叠加显示 人脸 / ReID / 步态 分数与识别姓名</p>
+      </div>
+    </div>
+
+    <!-- 样本面板 -->
+    <div class="sample-pane">
+      <div class="pane-title">识别样本（{{ samples.length }}）</div>
+      <div class="hint" *ngIf="samples.length === 0">暂无样本，人员经过后出现</div>
+
+      <div class="sample-card tech-card" *ngFor="let s of samples">
+        <div class="card-head">
+          <img [src]="photoUrl(s, 'body')" class="body-img" alt="人体" />
+          <div class="card-meta">
+            <span class="tid">#{{ s.tid }}</span>
+            <span class="ts">{{ s.ts }}</span>
+          </div>
+        </div>
+
+        <!-- 人脸 -->
+        <div class="mod-row">
+          <img [src]="photoUrl(s, 'face')" class="mod-img" alt="人脸"
+               onerror="this.style.visibility='hidden'" />
+          <div class="mod-info">
+            <span class="mod-name">人脸</span>
+            <span class="mod-sim" [class.hit]="s.face.name">{{ s.face.name || '—' }} {{ s.face.sim }}</span>
+          </div>
+          <ng-container *ngIf="!s.associated['face']">
+            <select class="form-select mini" [(ngModel)]="selectedPerson[s.id + '_face']" *ngIf="s.face.det > 0">
+              <option [ngValue]="null" disabled>关联…</option>
+              <option *ngFor="let p of persons" [ngValue]="p.id">{{ p.name }}</option>
+            </select>
+            <button class="tech-btn mini-btn" *ngIf="s.face.det > 0" (click)="associate(s, 'face')">入库</button>
+          </ng-container>
+          <span class="assoc-badge" *ngIf="s.associated['face']">✓ {{ personName(s.associated['face']) }}</span>
+        </div>
+
+        <!-- ReID -->
+        <div class="mod-row">
+          <img [src]="photoUrl(s, 'reid')" class="mod-img" alt="ReID"
+               onerror="this.style.visibility='hidden'" />
+          <div class="mod-info">
+            <span class="mod-name">ReID</span>
+            <span class="mod-sim" [class.hit]="s.reid.name">{{ s.reid.name || '—' }} {{ s.reid.sim }}</span>
+          </div>
+          <ng-container *ngIf="!s.associated['reid']">
+            <select class="form-select mini" [(ngModel)]="selectedPerson[s.id + '_reid']" *ngIf="s.reid.n > 0">
+              <option [ngValue]="null" disabled>关联…</option>
+              <option *ngFor="let p of persons" [ngValue]="p.id">{{ p.name }}</option>
+            </select>
+            <button class="tech-btn mini-btn" *ngIf="s.reid.n > 0" (click)="associate(s, 'reid')">入库</button>
+          </ng-container>
+          <span class="assoc-badge" *ngIf="s.associated['reid']">✓ {{ personName(s.associated['reid']) }}</span>
+        </div>
+
+        <!-- 步态 -->
+        <div class="mod-row">
+          <div class="mod-img gait-icon">🚶</div>
+          <div class="mod-info">
+            <span class="mod-name">步态</span>
+            <span class="mod-sim" [class.hit]="s.gait.name">
+              {{ s.gait.n >= 20 ? (s.gait.name || '—') + ' ' + s.gait.sim : '序列不足(' + s.gait.n + ')' }}
+            </span>
+          </div>
+          <ng-container *ngIf="!s.associated['gait']">
+            <select class="form-select mini" [(ngModel)]="selectedPerson[s.id + '_gait']" *ngIf="s.gait.n >= 20">
+              <option [ngValue]="null" disabled>关联…</option>
+              <option *ngFor="let p of persons" [ngValue]="p.id">{{ p.name }}</option>
+            </select>
+            <button class="tech-btn mini-btn" *ngIf="s.gait.n >= 20" (click)="associate(s, 'gait')">入库</button>
+          </ng-container>
+          <span class="assoc-badge" *ngIf="s.associated['gait']">✓ {{ personName(s.associated['gait']) }}</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- toast -->
+  <div class="toast" *ngIf="toast" [class.err]="toast.type === 'err'">{{ toast.msg }}</div>
+</div>

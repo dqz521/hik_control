@@ -62,6 +62,13 @@ import { filter } from 'rxjs/operators';
             </svg>
             步态关联
           </a>
+          <a class="nav-link" routerLink="/supervised" routerLinkActive="active">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <polygon points="23,7 16,12 23,17"/>
+              <rect x="1" y="5" width="15" height="14" rx="2"/>
+            </svg>
+            监督训练
+          </a>
           <a class="nav-link" routerLink="/logs" routerLinkActive="active">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <rect x="4" y="3" width="16" height="18" rx="2"/>

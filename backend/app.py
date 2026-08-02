@@ -22,6 +22,10 @@ from flask import Flask, Response, jsonify, request, send_file
 from flask_cors import CORS
 from flask_socketio import SocketIO, emit
 
+# 运行日志不刷 HTTP 请求行（GET /api/... 200），只看业务输出
+import logging
+logging.getLogger("werkzeug").setLevel(logging.ERROR)
+
 from door_detector import GlassDoorDetector
 from door_capture import DoorCapture
 from face_recognizer import FaceRecognizer
@@ -344,6 +348,14 @@ gait_recognizer = GaitRecognizer()
 person_tracker.face_recognizer = face_recognizer
 person_tracker.reid_recognizer = reid_recognizer
 person_tracker.gait_recognizer = gait_recognizer
+
+# 监督训练会话（NVR 回放识别 + 样本关联）
+from supervised_training import SupervisedTraining
+supervised = SupervisedTraining()
+supervised.face_recognizer = face_recognizer
+supervised.reid_recognizer = reid_recognizer
+supervised.gait_recognizer = gait_recognizer
+
 door_capture = DoorCapture(DOOR_DEVICE_CONFIG, face_recognizer, reid_recognizer)
 
 # 门禁验证轮询（降级：仅记录+即时正脸采样，不再做窗口跨越绑定）
@@ -1465,6 +1477,81 @@ def get_face_photo(person_id):
         return jsonify({"code": 1, "message": "无照片"}), 404
     photo_path = os.path.join(os.path.dirname(__file__), person["face_photo_path"])
     return send_file(photo_path, mimetype="image/jpeg")
+
+
+# ============================================================
+# 监督训练（NVR 回放识别 + 样本关联）
+# ============================================================
+
+@app.route("/api/supervised/start", methods=["POST"])
+def supervised_start():
+    """启动监督训练会话。JSON: {"date":"2026-07-31","window":"morning|evening"}"""
+    try:
+        data = request.get_json() or {}
+        date_str = data.get("date", "")
+        window = data.get("window", "")
+        ok, msg = supervised.start(date_str, window)
+        return jsonify({"code": 0 if ok else 1, "message": msg})
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return jsonify({"code": 1, "message": str(e)})
+
+
+@app.route("/api/supervised/stop", methods=["POST"])
+def supervised_stop():
+    supervised.stop()
+    return jsonify({"code": 0, "message": "已停止"})
+
+
+@app.route("/api/supervised/status", methods=["GET"])
+def supervised_status():
+    return jsonify({"code": 0, "data": supervised.status(), "message": "success"})
+
+
+@app.route("/api/supervised/stream")
+def supervised_stream():
+    """监督训练标注画面 MJPEG 流"""
+    def generate():
+        while True:
+            frame = supervised.get_frame()
+            if frame is None:
+                frame = generate_simulated_frame()
+            yield (b"--frame\r\n"
+                   b"Content-Type: image/jpeg\r\n\r\n" + frame + b"\r\n")
+            time.sleep(0.05)
+    return Response(generate(), mimetype="multipart/x-mixed-replace; boundary=frame")
+
+
+@app.route("/api/supervised/samples", methods=["GET"])
+def supervised_samples():
+    return jsonify({"code": 0, "data": supervised.get_samples(), "message": "success"})
+
+
+@app.route("/api/supervised/samples/<sample_id>/photo/<kind>", methods=["GET"])
+def supervised_sample_photo(sample_id, kind):
+    p = supervised.get_photo_path(sample_id, kind)
+    if not p:
+        return jsonify({"code": 1, "message": "图片不存在"}), 404
+    return send_file(p, mimetype="image/jpeg")
+
+
+@app.route("/api/supervised/associate", methods=["POST"])
+def supervised_associate():
+    """样本与已知人员关联入库。JSON: {"sample_id":"...","kind":"face|reid|gait","person_id":43}"""
+    try:
+        data = request.get_json() or {}
+        sample_id = data.get("sample_id", "")
+        kind = data.get("kind", "")
+        person_id = data.get("person_id")
+        if not sample_id or not kind or person_id is None:
+            return jsonify({"code": 1, "message": "缺少 sample_id/kind/person_id"})
+        ok, msg = supervised.associate(sample_id, kind, int(person_id))
+        return jsonify({"code": 0 if ok else 1, "message": msg})
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return jsonify({"code": 1, "message": str(e)})
 
 
 @app.route("/api/recognition/photo", methods=["GET"])

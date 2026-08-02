@@ -11,6 +11,7 @@ import { FaceManagementComponent } from './components/face-management/face-manag
 import { LogViewerComponent } from './components/log-viewer/log-viewer.component';
 import { ReidLinkComponent } from './components/reid-link/reid-link.component';
 import { GaitLinkComponent } from './components/gait-link/gait-link.component';
+import { SupervisedTrainingComponent } from './components/supervised-training/supervised-training.component';
 
 const routes: Routes = [
   { path: '', component: DoorControlComponent },
@@ -18,6 +19,7 @@ const routes: Routes = [
   { path: 'faces', component: FaceManagementComponent },
   { path: 'reid-link', component: ReidLinkComponent },
   { path: 'gait-link', component: GaitLinkComponent },
+  { path: 'supervised', component: SupervisedTrainingComponent },
   { path: 'logs', component: LogViewerComponent },
   { path: '**', redirectTo: '' }
 ];
@@ -30,7 +32,8 @@ const routes: Routes = [
     FaceManagementComponent,
     LogViewerComponent,
     ReidLinkComponent,
-    GaitLinkComponent
+    GaitLinkComponent,
+    SupervisedTrainingComponent
   ],
   imports: [
     BrowserModule,

@@ -47,6 +47,7 @@ Angular 前端（Flask 托管 dist/browser）
   /faces        FaceManagementComponent 人员与人脸管理
   /reid-link    ReidLinkComponent      ReID 开门截图人工关联
   /gait-link    GaitLinkComponent      出门步态候选人工关联
+  /supervised   SupervisedTrainingComponent 监督训练（NVR 回放识别+样本关联）
   /logs         LogViewerComponent     后端日志
 ```
 
@@ -83,6 +84,7 @@ correlator      = VerificationCorrelator(door_capture=door_capture, face_recogni
 
 | 版本 | 日期 | 关键变更 |
 |---|---|---|
+| v4.19 | 08-02 | 新增「监督训练」页：NVR 回放直读 + 三模态分数大字标注 + 人脸/ReID/步态样本关联入库；运行日志抑制 Werkzeug GET 请求行 |
 | v4.18 | 08-02 | ReID 图库治理：reid 去重阈值独立下调（0.65→0.58，拦同衣近重复帧，20 槽位覆盖更多穿着）；reid 自举存真实质量分（此前恒 0，配额淘汰退化为纯按新旧） |
 | v4.17 | 08-02 | **ReID 微调模型上线**：发现现网 sbs_r50_ibn.onnx 为坏件（与真模型特征无关），替换为官方权重+351张人工标注微调版（同事件 rank-1 10.9%→78.3%）；清理坏模型遗留 reid 图库样本；修复 onnxruntime-gpu 被 CPU 版覆盖 |
 | v4.16 | 08-02 | SkeletonGait 步态识别集成：出门兜底识别、正面进入人脸确认时自举、新增步态关联页 |
@@ -417,6 +419,15 @@ cd /opt/hik_control/backend
 - **ReID 关联页** (`/reid-link`)：展示开门事件触发的人体框截图，选择人员后调用 `/api/reid/associate`，提取 ReID embedding 入库。
 - **步态关联页** (`/gait-link`)：展示出门事件触发的步态候选（人体截图 + 预存 gait embedding），选择人员后调用 `/api/gait/associate`，直接写入 `face_samples(sample_type='gait')`。
 
+### 4.6 监督训练页（`/supervised`，v4.19）
+
+从 NVR 按时间直读回放码流（`cv2.VideoCapture` RTSP 回放，不落盘），逐帧做 YOLO 检测/IoU 跟踪 + 人脸/ReID/步态识别，**大字叠加**三模态分数与识别姓名（文泉驿字体，字号≥画面高/24）；右侧样本面板展示每个 track 的 人脸/ReID/步态 样本与识别分数，可对任一模态与已知人员关联（写入 `face_samples`，`source='supervised'`，`det_score=0.9`）。
+
+- 时段：早 08:50-09:10 / 晚 17:28-17:33（`backend/supervised_training.py` 的 `WINDOWS`）；快捷按钮=最近 3 个工作日×早晚，支持自定义日期
+- 会话单例：`SupervisedTraining`（同时只允许一个），`start/stop/status/stream/samples/associate` 见 API 表
+- 显示名取过阈值且分数最高的模态（绿=已识别，红=陌生人）；图库为空时各分数显示 0.0 属正常
+- 关联防呆：人脸需 det>0、步态需关键点序列 ≥20 帧才可入库
+
 ---
 
 ## 5. person_id 处理流程（核心）
@@ -622,6 +633,7 @@ AUTO_OPEN_CONFIG = {
 | 人员 | GET `/api/personnel/inside|records|stats|daily-stats|tracked|events`、`/api/personnel/person/<person_id>/stats` | 进出与统计 |
 | 人脸 | GET `/api/faces`、POST `/api/faces/register|capture/<person_id>|re-extract`、DELETE `/api/faces/<person_id>`、GET `/api/faces/photo/<person_id>` | 人脸管理 |
 | 步态 | GET `/api/gait/candidates`、GET `/api/gait/candidates/<id>/photo`、POST `/api/gait/associate` | 出门步态候选/关联 |
+| 监督训练 | POST `/api/supervised/start|stop`、GET `/api/supervised/status|stream|samples`、`/api/supervised/samples/<id>/photo/<kind>`、POST `/api/supervised/associate` | NVR 回放识别+样本关联 |
 | 门禁 | GET `/api/door-capture/stream|status|candidates`、POST `/api/door-capture/enroll|pull-persons|sync-to-facedb`、GET `/api/door/verifications`、`/api/door/face-samples/<person_id>` | 取流/注册/绑定调试 |
 | 日志 | GET `/api/logs`、`/api/logs/backend` | 日志 |
 
