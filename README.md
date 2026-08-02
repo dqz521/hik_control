@@ -423,7 +423,7 @@ cd /opt/hik_control/backend
 
 从 NVR 按时间直读回放码流（`cv2.VideoCapture` RTSP 回放，不落盘），逐帧做 YOLO 检测/IoU 跟踪 + 人脸/ReID/步态识别，**大字叠加**三模态分数与识别姓名（文泉驿字体，字号≥画面高/24）；右侧样本面板展示每个 track 的 人脸/ReID/步态 样本与识别分数，可对任一模态与已知人员关联（写入 `face_samples`，`source='supervised'`，`det_score=0.9`）。
 
-- 时段：早 08:50-09:10 / 晚 17:28-17:33（`backend/supervised_training.py` 的 `WINDOWS`）；快捷按钮=最近 3 个工作日×早晚，支持自定义日期
+- 时段：早 08:50-09:10 / 晚 17:29:30-17:35（`backend/supervised_training.py` 的 `WINDOWS`）；快捷按钮=最近 3 个工作日×早晚，支持自定义日期与自定义起止时间（v4.19.2）
 - 会话单例：`SupervisedTraining`（同时只允许一个），`start/stop/status/stream/samples/associate` 见 API 表
 - 显示名取过阈值且分数最高的模态（绿=已识别，红=陌生人）；图库为空时各分数显示 0.0 属正常
 - 关联防呆：人脸需 det>0、步态需关键点序列 ≥20 帧才可入库

@@ -23,7 +23,7 @@ NVR_IP, NVR_USER, NVR_PASS = "192.168.0.29", "admin", "asdASD321"
 NVR_TRACK = 301                       # CH3 前台
 WINDOWS = {
     "morning": ("08:50:00", "09:10:00"),
-    "evening": ("17:28:00", "17:33:00"),
+    "evening": ("17:29:30", "17:35:00"),
 }
 CROP_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                         "data", "supervised_crops")
