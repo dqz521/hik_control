@@ -83,6 +83,7 @@ correlator      = VerificationCorrelator(door_capture=door_capture, face_recogni
 
 | 版本 | 日期 | 关键变更 |
 |---|---|---|
+| v4.18 | 08-02 | ReID 图库治理：reid 去重阈值独立下调（0.65→0.58，拦同衣近重复帧，20 槽位覆盖更多穿着）；reid 自举存真实质量分（此前恒 0，配额淘汰退化为纯按新旧） |
 | v4.17 | 08-02 | **ReID 微调模型上线**：发现现网 sbs_r50_ibn.onnx 为坏件（与真模型特征无关），替换为官方权重+351张人工标注微调版（同事件 rank-1 10.9%→78.3%）；清理坏模型遗留 reid 图库样本；修复 onnxruntime-gpu 被 CPU 版覆盖 |
 | v4.16 | 08-02 | SkeletonGait 步态识别集成：出门兜底识别、正面进入人脸确认时自举、新增步态关联页 |
 | v4.15 | 07-31 | ReID 采样翻倍(10→30帧)、出门阈值降低(0.65→0.55)、reid_crops 保留1000张 |
@@ -367,7 +368,7 @@ cd /opt/hik_control/backend
 | `DoorCapture` | `_capture_interval` | 5s 自动抓拍 |
 | | 抓拍 det 阈值 / 去重阈值 / 反哺阈值 | 0.45 / 0.55 / 0.55 |
 | `DoorEventPoller` | 轮询周期 | 2s（`major=5, minor=75/38`，仅记录+即时采样） |
-| `person_db.store_sample_dedup` | `SAMPLE_DEDUP_SIM` | 0.65（样本去重） |
+| `person_db.store_sample_dedup` | `SAMPLE_DEDUP_SIM` | 0.65（face/pose/gait 去重）；`SAMPLE_DEDUP_SIM_REID`=0.58（reid 专用，v4.18） |
 | | 自动来源配额 | face ≤10 / reid ≤20 / gait ≤15 每人 |
 | 融合分数 | 权重 | `door×0.55 + face×w + reid×w + gait×w`（绑定停用后 door 恒为 0，w 见 3.2） |
 
@@ -528,8 +529,10 @@ correlator.on_verification(v)
    → 绑定后写入 face_samples(sample_type='gait')
 
 统一入口 person_db.store_sample_dedup()：
-  去重阈值 0.65（与主特征及已有样本比对）
-  自动来源配额：face ≤10 / reid ≤20 / gait ≤15 条/人（按 det_score 淘汰）
+  去重阈值 0.65（face/pose/gait；与主特征及已有样本比对）
+           0.58（reid 专用，v4.18：拦同衣近重复帧，槽位覆盖更多穿着）
+  自动来源配额：face ≤10 / reid ≤20 / gait ≤15 条/人
+  淘汰排序：det_score DESC, id DESC（reid 自举存匹配分/中性0.5，v4.18 前恒 0）
   防污染护栏：所有 auto_cross 样本入库前检查 known_persons.face_embedding，
               无主脸特征人员的人脸/ReID/Pose/Gait 均不写入；
               ReID 样本若 match 到他人则丢弃。

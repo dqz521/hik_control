@@ -11,6 +11,9 @@ import numpy as np
 
 # 样本去重阈值（余弦相似度）
 SAMPLE_DEDUP_SIM = 0.65
+# ReID 单独去重阈值（v4.18）：拦截同衣近重复帧（同事件 cos≈0.60），
+# 让 20 个槽位覆盖更多不同穿着；换装样本 cos≈0.48 不受影响
+SAMPLE_DEDUP_SIM_REID = 0.58
 # 自动来源样本配额（手工注册来源不受此限）
 MAX_AUTO_FACE_SAMPLES = 10
 MAX_AUTO_REID_SAMPLES = 20
@@ -531,13 +534,16 @@ def store_sample_dedup(person_id, embedding, det_score=0.0, source="",
                        photo_path=None, sample_type="face", max_keep=None):
     """带去重的样本统一入库入口
 
-    与人员主特征及已有同类样本余弦相似度 >= SAMPLE_DEDUP_SIM 视为重复。
+    与人员主特征及已有同类样本余弦相似度 >= 去重阈值 视为重复
+    （face/pose/gait 用 SAMPLE_DEDUP_SIM，reid 用 SAMPLE_DEDUP_SIM_REID）。
     自动来源（auto_cross/door_cam）默认使用较小配额，手工注册不限。
     返回 True=已入库，False=重复丢弃。
     """
     emb = np.asarray(embedding, dtype=np.float32)
     if emb.ndim != 1 or not np.all(np.isfinite(emb)):
         return False
+
+    dedup_sim = SAMPLE_DEDUP_SIM_REID if sample_type == "reid" else SAMPLE_DEDUP_SIM
 
     if max_keep is None:
         if source in ("auto_cross", "door_cam", "door_bind", "door_verify"):
@@ -557,13 +563,13 @@ def store_sample_dedup(person_id, embedding, det_score=0.0, source="",
         main = get_person_by_id(person_id)
         if main and main["face_embedding"]:
             ref = np.frombuffer(main["face_embedding"], dtype=np.float32)
-            if ref.size == emb.size and float(np.dot(emb, ref)) >= SAMPLE_DEDUP_SIM:
+            if ref.size == emb.size and float(np.dot(emb, ref)) >= dedup_sim:
                 return False
 
     # 与已有同类样本比对
     for s in get_face_samples_for_person(person_id, sample_type):
         old = np.frombuffer(s["embedding"], dtype=np.float32)
-        if old.size == emb.size and float(np.dot(emb, old)) >= SAMPLE_DEDUP_SIM:
+        if old.size == emb.size and float(np.dot(emb, old)) >= dedup_sim:
             return False
 
     add_face_sample(

@@ -938,8 +938,11 @@ class PersonTracker:
                     m = self.reid_recognizer.match(emb)
                     if m and m[0] != person_id:
                         continue
+                    # 质量分（v4.18）：命中图库用匹配分，未命中给中性默认，
+                    # 配额淘汰时优先保留高质样本（此前恒为 0，退化为纯按新旧淘汰）
+                    quality = m[2] if m else 0.5
                     if person_db.store_sample_dedup(
-                            person_id, emb, det_score=0.0,
+                            person_id, emb, det_score=quality,
                             source="auto_cross", sample_type="reid"):
                         added += 1
                     if added >= 5:
