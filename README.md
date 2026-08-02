@@ -84,6 +84,7 @@ correlator      = VerificationCorrelator(door_capture=door_capture, face_recogni
 
 | 版本 | 日期 | 关键变更 |
 |---|---|---|
+| v4.20 | 08-02 | 步态关键点全帧采集（生产 pose_sample_interval 10→1、gait_max_frames 60→150；监督页 pose 每帧采集）——SkeletonGait 官方 all_ordered 全帧率序列，抽稀会破坏时序 |
 | v4.19 | 08-02 | 新增「监督训练」页：NVR 回放直读 + 三模态分数大字标注 + 人脸/ReID/步态样本关联入库；运行日志抑制 Werkzeug GET 请求行 |
 | v4.18 | 08-02 | ReID 图库治理：reid 去重阈值独立下调（0.65→0.58，拦同衣近重复帧，20 槽位覆盖更多穿着）；reid 自举存真实质量分（此前恒 0，配额淘汰退化为纯按新旧） |
 | v4.17 | 08-02 | **ReID 微调模型上线**：发现现网 sbs_r50_ibn.onnx 为坏件（与真模型特征无关），替换为官方权重+351张人工标注微调版（同事件 rank-1 10.9%→78.3%）；清理坏模型遗留 reid 图库样本；修复 onnxruntime-gpu 被 CPU 版覆盖 |
@@ -340,9 +341,9 @@ cd /opt/hik_control/backend
 | `reid_id_threshold` | 0.65 | ReID 身份判定阈值（高于 reid match 0.55） |
 | `reid_id_threshold_exit` | 0.55 | 出门时降低 ReID 阈值 |
 | `gait_id_threshold` | 0.55 | Gait 身份判定阈值 |
-| `gait_min_frames` | 20 | 步态识别最少时序关键点帧数 |
-| `gait_max_frames` | 60 | 单轨迹步态关键点缓存上限 |
-| `pose_sample_interval/max` | 10 帧 / 5 | Pose 签名采集周期与轨迹缓存数 |
+| `gait_min_frames` | 20 | 步态识别最少时序关键点帧数（全帧采集≈0.8s） |
+| `gait_max_frames` | 150 | 单轨迹步态关键点缓存上限（v4.20 由 60 上调，≈6s） |
+| `pose_sample_interval/max` | **1 帧** / 5 | Pose/步态采集周期（v4.20 全帧采集，官方 all_ordered 全帧率）与轨迹签名缓存数 |
 | `pose_id_threshold` | 0.90 | Pose 身份判定阈值（弱特征用高阈值，**当前禁用**） |
 | `fusion_w_enter` | face 0.28 / reid 0.14 / gait 0.05 / pose 0.0 | 入门融合权重 |
 | `fusion_w_exit` | face 0.12 / reid 0.25 / gait 0.08 / pose 0.0 | 出门融合权重（ReID/Gait 上调，Pose 禁用） |

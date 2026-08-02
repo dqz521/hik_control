@@ -112,10 +112,11 @@ class PersonTracker:
         # Gait 步态：时序关键点序列，作为人脸/ReID 后的第三级身份票
         self.gait_id_threshold = 0.55   # 余弦相似度判定阈值
         self.gait_min_frames = 20       # 最少有效帧数
-        self.gait_max_frames = 60       # 轨迹缓存最大帧数
+        self.gait_max_frames = 150      # 轨迹缓存最大帧数（全帧采集≈6s，v4.20 由 60 上调）
 
         # Pose 骨骼签名：弱身份特征（体型比例），不参与 person_id 判定
-        self.pose_sample_interval = 10  # 每 N 个处理帧采集一次
+        # v4.20：全帧采集（SkeletonGait 官方 all_ordered 全帧率序列，抽稀会破坏时序）
+        self.pose_sample_interval = 1   # 每 N 个处理帧采集一次
         self.pose_sample_max = 5        # 单轨迹保留的签名数
         self.pose_id_threshold = 0.90   # 弱特征用高阈值
 

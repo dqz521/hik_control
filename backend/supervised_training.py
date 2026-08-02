@@ -293,6 +293,7 @@ class SupervisedTraining:
         h, w = frame.shape[:2]
         if self.frame_idx % EMBED_EVERY == 1:
             self._detect_and_update(frame)
+        self._collect_gait(frame)   # 步态关键点全帧采集（v4.20，贴近官方全帧率序列）
         # 绘制（每帧，用最近一次 track 信息）
         for t in self._tracks.values():
             if t.miss > 2:
@@ -399,32 +400,48 @@ class SupervisedTraining:
                     t.face_crop = head
                     break
 
-        # 步态关键点
-        if self.gait_recognizer is not None:
-            try:
-                pose = self._ensure_yolo_pose()
-                pres = pose(frame, conf=0.4, verbose=False)
-                for r in pres:
-                    if r.keypoints is None or r.boxes is None:
+    def _collect_gait(self, frame):
+        """每帧采集步态关键点并分配到各 track（v4.20 全帧率）。
+
+        若 track 关键点达到下限则（定期）更新其 gait embedding 与匹配分。
+        """
+        if self.gait_recognizer is None or not self._tracks:
+            return
+        h, w = frame.shape[:2]
+        try:
+            pose = self._ensure_yolo_pose()
+            pres = pose(frame, conf=0.4, verbose=False)
+        except Exception:
+            return
+        for r in pres:
+            if r.keypoints is None or r.boxes is None:
+                continue
+            for kps, pbox in zip(r.keypoints, r.boxes.xyxy.tolist()):
+                pcx = (pbox[0] + pbox[2]) / 2
+                pcy = (pbox[1] + pbox[3]) / 2
+                # 按关键点中心归属到包含它的 track
+                target = None
+                for t in self._tracks.values():
+                    if t.miss > 2:
                         continue
-                    for kps, pbox in zip(r.keypoints, r.boxes.xyxy.tolist()):
-                        pcx = (pbox[0] + pbox[2]) / 2
-                        pcy = (pbox[1] + pbox[3]) / 2
-                        if not (x1 <= pcx <= x2 and y1 <= pcy <= y2):
-                            continue
-                        conf = (kps.conf[0].tolist() if kps.conf is not None
-                                else [0] * 17)
-                        xy = kps.xy[0].tolist()
-                        kn = np.array([[px / w, py / h, c]
-                                       for (px, py), c in zip(xy, conf)],
-                                      dtype=np.float32)
-                        t.gait_kpts.append(kn)
+                    x1, y1, x2, y2 = t.bbox
+                    if x1 <= pcx <= x2 and y1 <= pcy <= y2:
+                        target = t
                         break
-            except Exception:
-                pass
+                if target is None:
+                    continue
+                conf = (kps.conf[0].tolist() if kps.conf is not None
+                        else [0] * 17)
+                xy = kps.xy[0].tolist()
+                kn = np.array([[px / w, py / h, c]
+                               for (px, py), c in zip(xy, conf)],
+                              dtype=np.float32)
+                target.gait_kpts.append(kn)
+        # gait embedding：达到下限后每新增 25 帧（≈1s）更新一次
+        for t in self._tracks.values():
             if (len(t.gait_kpts) >= GAIT_MIN_FRAMES
                     and (t.gait_emb is None
-                         or len(t.gait_kpts) - t.gait_seq_at >= 20)):
+                         or len(t.gait_kpts) - t.gait_seq_at >= 25)):
                 seq = np.stack(list(t.gait_kpts), axis=0).astype(np.float32)
                 emb = self.gait_recognizer.embed(seq)
                 if emb is not None:
