@@ -56,6 +56,12 @@ import { filter } from 'rxjs/operators';
             </svg>
             ReID 关联
           </a>
+          <a class="nav-link" routerLink="/gait-link" routerLinkActive="active">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/>
+            </svg>
+            步态关联
+          </a>
           <a class="nav-link" routerLink="/logs" routerLinkActive="active">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <rect x="4" y="3" width="16" height="18" rx="2"/>

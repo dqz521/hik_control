@@ -1,0 +1,36 @@
+{
+  "tag": "E2_frozen_tri_weak",
+  "model": "/opt/hik_control/finetune_data/sbs_runs/E2_frozen_tri_weak/model_final.pth",
+  "n_gallery": 281,
+  "n_query": 70,
+  "closed_set": {
+    "rank1": 0.17142857142857143,
+    "rank5": 0.4857142857142857,
+    "mAP": 0.11373067631438943
+  },
+  "threshold": {
+    "same_min": 0.9915550947189331,
+    "same_mean": 0.9987191842720572,
+    "cross_max": 0.9999431371688843,
+    "cross_mean": 0.998351833845651,
+    "margin": -0.008388042449951172,
+    "recall_at_current_thr": 1.0,
+    "far_at_current_thr": 1.0,
+    "recommended_thr": 0.9987549781799316,
+    "recall_at_recommended": 0.6371681415929203,
+    "far_at_recommended": 0.5185761003591915
+  },
+  "events": {
+    "n_query_same_event": 46,
+    "same_event_rank1": 0.021739130434782608,
+    "cos_same_event": 0.9993764058403347,
+    "cos_cross_event_same_person": 0.9994872314589364,
+    "cos_cross_person": 0.9998106964996882
+  },
+  "open_set": {
+    "n_distractor": 1000,
+    "max_sim_p95": 0.9999998211860657,
+    "FAR@0.55": 1.0,
+    "FAR@1.00": 0.994
+  }
+}

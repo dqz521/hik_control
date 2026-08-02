@@ -4,7 +4,6 @@ import torch.nn as nn
 import os
 import numpy as np
 import os.path as osp
-import matplotlib.pyplot as plt
 
 from base_model import BaseModel
 from modules import SetBlockWrapper, HorizontalPoolingPyramid, PackSequenceWrapper, SeparateFCs, SeparateBNNecks, conv1x1, conv3x3, BasicBlock2D, BasicBlockP3D, BasicBlock3D

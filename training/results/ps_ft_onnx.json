@@ -1,0 +1,36 @@
+{
+  "tag": "ps_ft_onnx",
+  "model": "/opt/hik_control/finetune_data/sbs_runs/_export/sbs_r50_ibn_ft.onnx",
+  "n_gallery": 281,
+  "n_query": 70,
+  "closed_set": {
+    "rank1": 0.8428571428571429,
+    "rank5": 0.9428571428571428,
+    "mAP": 0.4947729212441987
+  },
+  "threshold": {
+    "same_min": -0.1324431598186493,
+    "same_mean": 0.2857296559363265,
+    "cross_max": 0.5801061391830444,
+    "cross_mean": 0.08844160029405455,
+    "margin": -0.7125492990016937,
+    "recall_at_current_thr": 0.09242871189773845,
+    "far_at_current_thr": 0.00021444271698922425,
+    "recommended_thr": 0.17895813286304474,
+    "recall_at_recommended": 0.6941986234021632,
+    "far_at_recommended": 0.1990028413660001
+  },
+  "events": {
+    "n_query_same_event": 46,
+    "same_event_rank1": 0.782608695652174,
+    "cos_same_event": 0.6035894372540972,
+    "cos_cross_event_same_person": 0.4827383922679084,
+    "cos_cross_person": 0.408578288768019
+  },
+  "open_set": {
+    "n_distractor": 1000,
+    "max_sim_p95": 0.9999998807907104,
+    "FAR@0.55": 0.363,
+    "FAR@0.18": 1.0
+  }
+}

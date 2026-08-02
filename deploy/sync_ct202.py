@@ -11,11 +11,22 @@ scp = SCPClient(c.get_transport())
 base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # 上传更新的后端文件
-for f in ["app.py", "door_capture.py", "person_tracker.py", "person_db.py",
-           "face_recognizer.py", "reid_recognizer.py", "door_detector.py", "db.py",
-           "door_event_listener.py"]:
+backend_files = ["app.py", "door_capture.py", "person_tracker.py", "person_db.py",
+                 "face_recognizer.py", "reid_recognizer.py", "gait_recognizer.py",
+                 "skeleton_gait.py", "door_detector.py", "db.py",
+                 "door_event_listener.py", "requirements.txt"]
+for f in backend_files:
     scp.put(os.path.join(base, "backend", f), f"/opt/hik_control/backend/{f}")
-    print(f"  ✓ {f}")
+    print(f"  [OK] {f}")
+
+# 上传 OpenGait 模型代码
+opengait_files = ["utils.py", "base_model.py", "modules.py", "deepgaitv2.py",
+                  "basic_blocks.py", "common.py", "__init__.py"]
+for f in opengait_files:
+    local_path = os.path.join(base, "backend", "models", "opengait", f)
+    if os.path.isfile(local_path):
+        scp.put(local_path, f"/opt/hik_control/backend/models/opengait/{f}")
+        print(f"  [OK] models/opengait/{f}")
 
 # 上传前端
 dist = os.path.join(base, "frontend", "dist", "browser")
@@ -23,8 +34,19 @@ for f in os.listdir(dist):
     fp = os.path.join(dist, f)
     if os.path.isfile(fp):
         scp.put(fp, f"/opt/hik_control/frontend/dist/browser/{f}")
-        print(f"  ✓ {f}")
+        print(f"  [OK] {f}")
 scp.close()
+
+# 安装/更新依赖（einops 等为 SkeletonGait 新增依赖）
+print("安装依赖...")
+i, o, e = c.exec_command(
+    "cd /opt/hik_control/backend && .venv/bin/pip install -r requirements.txt 2>&1 | tail -10",
+    timeout=120)
+o.channel.settimeout(120)
+print(o.read().decode())
+err = e.read().decode()
+if err:
+    print("pip stderr:", err[:500])
 
 # 重启（使用 start.sh 以启用 GPU 的 LD_LIBRARY_PATH）
 c.exec_command("pkill -9 -f 'python.*app.py' 2>/dev/null")

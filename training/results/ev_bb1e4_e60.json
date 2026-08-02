@@ -1,0 +1,36 @@
+{
+  "tag": "ev_bb1e4_e60",
+  "model": "/opt/hik_control/finetune_data/sbs_runs/ev_bb1e4_e60/model_final.pth",
+  "n_gallery": 281,
+  "n_query": 70,
+  "closed_set": {
+    "rank1": 0.6142857142857143,
+    "rank5": 0.8428571428571429,
+    "mAP": 0.3119178510510022
+  },
+  "threshold": {
+    "same_min": -0.12424284219741821,
+    "same_mean": 0.2564171371936172,
+    "cross_max": 0.6355096697807312,
+    "cross_mean": 0.14840827423018865,
+    "margin": -0.7597525119781494,
+    "recall_at_current_thr": 0.029498525073746312,
+    "far_at_current_thr": 0.0003752747547311424,
+    "recommended_thr": 0.21332989633083344,
+    "recall_at_recommended": 0.5791543756145526,
+    "far_at_recommended": 0.2654800836326596
+  },
+  "events": {
+    "n_query_same_event": 46,
+    "same_event_rank1": 0.4782608695652174,
+    "cos_same_event": 0.4753959689127362,
+    "cos_cross_event_same_person": 0.42078225016593934,
+    "cos_cross_person": 0.41903068380696434
+  },
+  "open_set": {
+    "n_distractor": 1000,
+    "max_sim_p95": 0.9999998807907104,
+    "FAR@0.55": 0.152,
+    "FAR@0.21": 0.992
+  }
+}

@@ -109,14 +109,19 @@ class PersonTracker:
         self.reid_id_threshold = 0.65
         self.reid_id_threshold_exit = 0.55  # 出门时人脸不可见，降低 ReID 阈值
 
-        # Pose 骨骼签名：弱身份特征（体型比例），第三级身份票
+        # Gait 步态：时序关键点序列，作为人脸/ReID 后的第三级身份票
+        self.gait_id_threshold = 0.55   # 余弦相似度判定阈值
+        self.gait_min_frames = 20       # 最少有效帧数
+        self.gait_max_frames = 60       # 轨迹缓存最大帧数
+
+        # Pose 骨骼签名：弱身份特征（体型比例），不参与 person_id 判定
         self.pose_sample_interval = 10  # 每 N 个处理帧采集一次
         self.pose_sample_max = 5        # 单轨迹保留的签名数
         self.pose_id_threshold = 0.90   # 弱特征用高阈值
 
-        # 融合权重（方向相关）：出门时人脸不可见概率高，ReID/Pose 权重上调
-        self.fusion_w_enter = {"face": 0.28, "reid": 0.14, "pose": 0.0}
-        self.fusion_w_exit = {"face": 0.12, "reid": 0.25, "pose": 0.0}
+        # 融合权重（方向相关）：出门时人脸不可见概率高，ReID/Gait 权重上调
+        self.fusion_w_enter = {"face": 0.28, "reid": 0.14, "gait": 0.05, "pose": 0.0}
+        self.fusion_w_exit = {"face": 0.12, "reid": 0.25, "gait": 0.08, "pose": 0.0}
 
         # 事件
         self.recent_events = deque(maxlen=50)
@@ -125,9 +130,10 @@ class PersonTracker:
         self._scale_x = 1.0
         self._scale_y = 1.0
 
-        # 人脸/行人识别器（由 app.py 注入）
+        # 人脸/行人/步态识别器（由 app.py 注入）
         self.face_recognizer = None
         self.reid_recognizer = None
+        self.gait_recognizer = None
         # 门状态引用（由 app.py 注入，{visual_detected: bool, ...}）
         self.door_state = {"visual_detected": False}
 
@@ -377,7 +383,10 @@ class PersonTracker:
                     "person_id": None,
                     "reid_samples": [],       # 当前轨迹期间采集的 Re-ID embedding
                     "face_samples": [],       # [(embedding, det_score)] 最佳人脸样本，跨越时投票
-                    "pose_samples": [],       # [(signature, quality)] Pose 骨骼签名，第三级身份票
+                    "pose_samples": [],       # [(signature, quality)] Pose 骨骼签名，不参与身份判定
+                    "gait_kpts": deque(maxlen=self.gait_max_frames),  # 时序 COCO17 关键点，供步态识别
+                    "gait_score": None,       # 最近一次步态匹配分数
+                    "gait_harvested": False,  # 本次跨越是否成功自举步态样本
                 }
 
     def _head_region(self, track, original_frame):
@@ -468,9 +477,10 @@ class PersonTracker:
         return v / n, quality
 
     def _collect_pose_samples(self, frame):
-        """轨迹存活期间周期性采集 Pose 签名（按检测框中心关联到轨迹）"""
+        """轨迹存活期间周期性采集 Pose 签名 + 步态时序关键点（按检测框中心关联到轨迹）"""
         if not self._ensure_yolo_pose():
             return
+        h, w = frame.shape[:2]
         try:
             results = self._yolo_pose(frame, conf=0.4, verbose=False)
         except Exception:
@@ -495,12 +505,18 @@ class PersonTracker:
                         best_tid, best_dist = tid, d
                 if best_tid is None:
                     continue
-                buf = self.tracks[best_tid]["pose_samples"]
+                track = self.tracks[best_tid]
+                buf = track["pose_samples"]
                 if any(float(np.dot(old, vec)) >= 0.995 for old, _ in buf):
                     continue
                 buf.append((vec, quality))
                 buf.sort(key=lambda t: t[1], reverse=True)
                 del buf[self.pose_sample_max:]
+
+                # 同时把归一化后的 COCO17 关键点追加到步态时序缓存
+                kpts_norm = np.array([[pt[0] / w, pt[1] / h, c]
+                                      for pt, c in zip(xy, conf)], dtype=np.float32)
+                track["gait_kpts"].append(kpts_norm)
 
     def _pose_gallery(self):
         """Pose 签名图库（face_samples 中 sample_type='pose'）"""
@@ -540,6 +556,38 @@ class PersonTracker:
             if m and m[2] > best:
                 best = m[2]
         return best
+
+    def _extract_gait_embedding(self, track):
+        """从轨迹时序关键点提取步态 embedding，失败返回 None。"""
+        if self.gait_recognizer is None:
+            return None
+        kpts = list(track.get("gait_kpts", []))
+        if len(kpts) < self.gait_min_frames:
+            return None
+        seq = np.stack(kpts, axis=0).astype(np.float32)
+        try:
+            return self.gait_recognizer.embed(seq)
+        except Exception as e:
+            print(f"[Tracker] 步态特征提取异常: {e}")
+            return None
+
+    def _track_gait_max_sim(self, track_id, person_id):
+        """当前轨迹步态 embedding 与目标 person_id 的最大相似度（融合分用）"""
+        if person_id is None or self.gait_recognizer is None:
+            return 0.0
+        track = self.tracks.get(track_id)
+        if not track:
+            return 0.0
+        emb = self._extract_gait_embedding(track)
+        if emb is None:
+            return 0.0
+        try:
+            m = self.gait_recognizer.match(emb)
+            if m and m[0] == person_id:
+                return float(m[2])
+        except Exception:
+            pass
+        return 0.0
 
     def _check_crossings(self, frame_h, frame_w, original_frame=None):
         """门线跨越判定：稳定侧状态机 + middle 迟滞 + 连续帧确认 + 冷却防抖
@@ -618,6 +666,10 @@ class PersonTracker:
         identity_source = "unknown"
         face_score = 0.0
         reid_score = 0.0
+        gait_id_score = 0.0
+        gait_score = 0.0
+        track["gait_score"] = None
+        track["gait_harvested"] = False
 
         # 候选 embedding：轨迹存活期缓存的最佳样本
         candidates = list(track.get("face_samples", []))
@@ -693,7 +745,25 @@ class PersonTracker:
                 identity_source = "reid"
                 print(f"[Tracker] Track#{tid} ReID定身份: {person_name} sim={reid_id_score:.2f}")
 
-        # Pose 骨骼签名：已禁用（v4.12 权重归零）
+        # Gait 步态识别：人脸/ReID 均失败时，用时序关键点序列兜底
+        gait_emb = None
+        if self.gait_recognizer is not None:
+            gait_emb = self._extract_gait_embedding(track)
+        if person_id is None and gait_emb is not None:
+            try:
+                m = self.gait_recognizer.match(gait_emb)
+                if m and m[2] >= self.gait_id_threshold:
+                    person_id = m[0]
+                    person_name = m[1]
+                    gait_id_score = m[2]
+                    is_stranger = 0
+                    confidence = gait_id_score
+                    identity_source = "gait"
+                    print(f"[Tracker] Track#{tid} Gait定身份: {person_name} sim={gait_id_score:.2f}")
+            except Exception:
+                pass
+
+        # Pose 骨骼签名：已禁用（v4.12 权重归零），不参与 person_id 判定
         pose_id_score = 0.0
         if False:  # 原: if person_id is None and track.get("pose_samples"):
             pose_gallery = self._pose_gallery()
@@ -736,30 +806,53 @@ class PersonTracker:
             track["identity_score"] = round(float(confidence), 3)
             reid_score = self._track_reid_max_sim(tid, person_id)
             pose_score = self._track_pose_max_sim(tid, person_id)
+            # 步态融合分：若已定身份，看与该身份的相似度；否则为 0
+            gait_score = 0.0
+            if person_id is not None and gait_emb is not None:
+                try:
+                    m = self.gait_recognizer.match(gait_emb)
+                    if m and m[0] == person_id:
+                        gait_score = float(m[2])
+                except Exception:
+                    pass
+            track["gait_score"] = round(gait_score, 3) if gait_score > 0 else None
             door_score = 0.0  # 门禁窗口绑定已停用，door 分量恒为 0
             w = self.fusion_w_exit if direction == "exit" else self.fusion_w_enter
             fusion = {
                 "door": round(door_score, 3),
                 "face": round(face_score, 3),
                 "reid": round(reid_score, 3),
+                "gait": round(gait_score, 3),
                 "pose": round(pose_score, 3),
                 "score": round(door_score * 0.55 + min(face_score, 1.0) * w["face"]
                                + max(reid_score, 0.0) * w["reid"]
+                               + max(gait_score, 0.0) * w["gait"]
                                + max(pose_score, 0.0) * w["pose"], 3),
                 "source": identity_source,
             }
             track["fusion"] = fusion
 
-            # 高分自举：人脸确认存人脸+ReID+Pose；ReID确认存ReID+Pose；Pose确认不反哺（太弱）
+            # 高分自举：人脸确认存人脸+ReID+Pose；ReID确认存ReID+Pose；
+            # Gait 仅在正面进入且人脸已识别到时自举（ regardless of face harvest threshold）
             face_confirmed = (identity_source == "face"
                               and face_score >= self.harvest_threshold)
             reid_confirmed = (identity_source == "reid"
                               and reid_id_score >= self.reid_id_threshold)
+            face_recognized = (identity_source == "face")
             if person_id is not None and (face_confirmed or reid_confirmed):
                 self._harvest_track_samples(
                     person_id, tid,
                     best_embedding if face_confirmed else None,
                     best_det, face_photo_path)
+
+            gait_harvest_ok = False
+            if (person_id is not None and direction == "enter"
+                    and face_recognized and gait_emb is not None):
+                gait_harvest_ok = self._harvest_gait_sample(person_id, gait_emb)
+            track["gait_harvested"] = gait_harvest_ok
+
+            # 出门时生成步态候选，供前端步态关联页绑定
+            gait_candidate = self._capture_gait_candidate(tid, track, direction, original_frame)
 
             return {
                 "id": record_id,
@@ -773,9 +866,45 @@ class PersonTracker:
                 "face_photo": face_photo_path,
                 "timestamp": now.strftime("%Y-%m-%d %H:%M:%S"),
                 "fusion": fusion,
+                "gait_candidate": gait_candidate,
             }
         except Exception as e:
             print(f"[Tracker] 事件写入失败: {e}")
+            return None
+
+    def _capture_gait_candidate(self, tid, track, direction, original_frame):
+        """出门时保存步态候选：人体截图 + 关键点序列对应的 gait embedding。
+
+        仅在出门方向、且已采集到足够时序关键点时生成候选，供前端步态关联页使用。
+        返回 candidate 字典（含原始帧截图 bytes、embedding bytes、bbox），失败返回 None。
+        """
+        if direction != "exit" or original_frame is None:
+            return None
+        gait_kpts = list(track.get("gait_kpts", []))
+        if len(gait_kpts) < self.gait_min_frames:
+            return None
+        try:
+            emb = self._extract_gait_embedding(track)
+            if emb is None:
+                return None
+            # 从小帧 bbox 缩放裁剪原帧人体区域
+            x, y, bw, bh = track["bbox"]
+            sx, sy = self._scale_x, self._scale_y
+            x1 = max(0, int(x * sx))
+            y1 = max(0, int(y * sy))
+            x2 = min(original_frame.shape[1], int((x + bw) * sx))
+            y2 = min(original_frame.shape[0], int((y + bh) * sy))
+            if x2 <= x1 or y2 <= y1:
+                return None
+            crop = original_frame[y1:y2, x1:x2]
+            _, jpeg = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 85])
+            return {
+                "jpeg": jpeg.tobytes(),
+                "embedding": emb.tobytes(),
+                "bbox": [x1, y1, x2, y2],
+            }
+        except Exception as e:
+            print(f"[Tracker] 步态候选采集异常: {e}")
             return None
 
     def _harvest_track_samples(self, person_id, tid, face_emb, face_det, photo_path):
@@ -832,6 +961,29 @@ class PersonTracker:
                     print(f"[Tracker] 自举Pose签名: person_id={person_id} +{added}")
         except Exception as e:
             print(f"[Tracker] 样本自举异常: {e}")
+
+    def _harvest_gait_sample(self, person_id, gait_emb):
+        """步态样本自举：仅在人脸已识别且正面进入时入库。
+
+        同样执行防污染护栏：该 person_id 必须有主人脸特征。
+        """
+        try:
+            person = person_db.get_person_by_id(person_id)
+            if not person or not person.get("face_embedding"):
+                print(f"[Tracker] 步态自举拦截: person_id={person_id} 无主脸特征")
+                return False
+            if gait_emb is None or gait_emb.ndim != 1:
+                return False
+            ok = person_db.store_sample_dedup(
+                person_id, gait_emb, det_score=0.0,
+                source="auto_cross", sample_type="gait",
+                max_keep=person_db.MAX_AUTO_GAIT_SAMPLES)
+            if ok:
+                print(f"[Tracker] 自举步态样本: person_id={person_id}")
+            return ok
+        except Exception as e:
+            print(f"[Tracker] 步态样本自举异常: {e}")
+            return False
 
     def _cleanup_tracks(self):
         now = time.time()
@@ -1010,6 +1162,16 @@ class PersonTracker:
             label = track.get("name") or f"#{tid}"
             conf = track.get("conf", 0)
             _dtext(debug, f"{label} {conf:.0%}", (ox, oy - 8), 0.45, color)
+
+            # 步态识别分数 + 自举状态（跨越后显示）
+            gait_score = track.get("gait_score")
+            gait_harvested = track.get("gait_harvested", False)
+            if gait_score is not None:
+                gait_text = f"gait:{gait_score:.2f}"
+                if gait_harvested:
+                    gait_text += " H"
+                _dtext(debug, gait_text, (ox, oy + oh + 18), 0.38,
+                       (0, 255, 100) if gait_harvested else (0, 200, 255))
 
         _dtext(debug, "DEBUG 2: YOLO Body + Trajectory", (10, 30), 0.5, (0, 200, 255))
         _dtext(debug, f"Tracks: {len(self.tracks)}", (10, 60), 0.4, (150, 150, 150))
@@ -1314,7 +1476,8 @@ class PersonTracker:
             track = self.tracks.get(tid) if tid is not None else None
             fusion = (track.get("fusion") if track else None) or ev.get("fusion") or {
                 "door": 0.0, "face": float(ev.get("confidence", 0.0) or 0.0),
-                "reid": 0.0, "score": float(ev.get("confidence", 0.0) or 0.0),
+                "reid": 0.0, "gait": 0.0, "pose": 0.0,
+                "score": float(ev.get("confidence", 0.0) or 0.0),
                 "source": track.get("identity_source") if track else "unknown",
             }
             out.append({

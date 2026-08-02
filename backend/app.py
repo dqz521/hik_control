@@ -26,6 +26,7 @@ from door_detector import GlassDoorDetector
 from door_capture import DoorCapture
 from face_recognizer import FaceRecognizer
 from reid_recognizer import ReIDRecognizer
+from gait_recognizer import GaitRecognizer
 import db
 import person_db
 from person_tracker import PersonTracker
@@ -196,6 +197,87 @@ def _restore_body_crops_from_disk():
         })
 
 
+# ============================================================
+# 出门步态候选缓存（供步态关联页使用）
+# ============================================================
+_gait_candidates = []        # 最近 N 个出门步态候选
+_gait_candidates_lock = threading.Lock()
+_GAIT_CROP_DIR = os.path.join(os.path.dirname(__file__), "data", "gait_crops")
+_GAIT_CROP_MAX = 9           # 前端显示数量
+_GAIT_CROP_KEEP = 1000       # 磁盘最多保留张数
+
+
+def _store_gait_candidate(candidate):
+    """保存出门步态候选截图 + embedding 到磁盘，并加入内存列表。"""
+    global _gait_candidates
+    if not candidate:
+        return
+    try:
+        os.makedirs(_GAIT_CROP_DIR, exist_ok=True)
+        now = datetime.now()
+        ts = now.strftime("%Y%m%d_%H%M%S_%f")
+        fname = f"gait_{ts}"
+        jpg_path = os.path.join(_GAIT_CROP_DIR, f"{fname}.jpg")
+        emb_path = os.path.join(_GAIT_CROP_DIR, f"{fname}.npy")
+
+        with open(jpg_path, "wb") as f:
+            f.write(candidate["jpeg"])
+        np.save(emb_path, np.frombuffer(candidate["embedding"], dtype=np.float32))
+
+        with _gait_candidates_lock:
+            _gait_candidates.insert(0, {
+                "id": fname,
+                "path": f"data/gait_crops/{fname}.jpg",
+                "embedding_path": emb_path,
+                "ts": now.isoformat(),
+                "bbox": candidate["bbox"],
+                "associated": False,
+                "associated_person_id": None,
+            })
+            # 保留最近 KEEP 条
+            if len(_gait_candidates) > _GAIT_CROP_KEEP:
+                for old in _gait_candidates[_GAIT_CROP_KEEP:]:
+                    old_jpg = os.path.join(os.path.dirname(__file__), old["path"])
+                    old_npy = old["embedding_path"]
+                    if os.path.isfile(old_jpg):
+                        os.remove(old_jpg)
+                    if os.path.isfile(old_npy):
+                        os.remove(old_npy)
+                _gait_candidates = _gait_candidates[:_GAIT_CROP_KEEP]
+    except Exception as e:
+        print(f"[Gait] 保存候选异常: {e}")
+
+
+def _restore_gait_candidates_from_disk():
+    """从磁盘恢复 _gait_candidates 列表（进程重启后调用）。"""
+    global _gait_candidates
+    if not os.path.isdir(_GAIT_CROP_DIR):
+        return
+    files = sorted(
+        [f for f in os.listdir(_GAIT_CROP_DIR) if f.endswith(".jpg")],
+        reverse=True
+    )
+    for fname_jpg in files[:_GAIT_CROP_KEEP]:
+        fname = fname_jpg[:-4]
+        fpath = os.path.join(_GAIT_CROP_DIR, fname_jpg)
+        emb_path = os.path.join(_GAIT_CROP_DIR, f"{fname}.npy")
+        try:
+            mtime = os.path.getmtime(fpath)
+            from datetime import datetime as dt
+            ts = dt.fromtimestamp(mtime).isoformat()
+        except Exception:
+            ts = ""
+        _gait_candidates.append({
+            "id": fname,
+            "path": f"data/gait_crops/{fname}.jpg",
+            "embedding_path": emb_path,
+            "ts": ts,
+            "bbox": [],
+            "associated": False,
+            "associated_person_id": None,
+        })
+
+
 def get_door_stats_data():
     """获取统计数据（优先从数据库读取）"""
     try:
@@ -258,8 +340,10 @@ door_detector = GlassDoorDetector()
 person_tracker = PersonTracker()
 face_recognizer = FaceRecognizer()
 reid_recognizer = ReIDRecognizer()
+gait_recognizer = GaitRecognizer()
 person_tracker.face_recognizer = face_recognizer
 person_tracker.reid_recognizer = reid_recognizer
+person_tracker.gait_recognizer = gait_recognizer
 door_capture = DoorCapture(DOOR_DEVICE_CONFIG, face_recognizer, reid_recognizer)
 
 # 门禁验证轮询（降级：仅记录+即时正脸采样，不再做窗口跨越绑定）
@@ -447,6 +531,10 @@ def rtsp_capture_loop():
                         if len(person_events) > 50:
                             person_events = person_events[-50:]
                     socketio.emit("person_events", pevents)
+                    # 保存出门步态候选
+                    for ev in pevents:
+                        if ev.get("gait_candidate"):
+                            _store_gait_candidate(ev["gait_candidate"])
                     try:
                         inside = person_db.get_currently_inside()
                         socketio.emit("personnel_update", {
@@ -1271,6 +1359,103 @@ def associate_body_crop():
         import traceback
         traceback.print_exc()
         return jsonify({"code": 1, "message": str(e)})
+
+
+@app.route("/api/gait/candidates", methods=["GET"])
+def get_gait_candidates():
+    """返回最近 N 个出门步态候选，供步态关联页使用。"""
+    try:
+        global _gait_candidates
+        limit = request.args.get("limit", _GAIT_CROP_MAX, type=int)
+        with _gait_candidates_lock:
+            if not _gait_candidates and os.path.isdir(_GAIT_CROP_DIR):
+                _restore_gait_candidates_from_disk()
+            result = []
+            for item in _gait_candidates[:limit]:
+                result.append({
+                    "id": item["id"],
+                    "path": item["path"],
+                    "ts": item["ts"],
+                    "bbox": item["bbox"],
+                    "associated": item.get("associated", False),
+                    "associated_person_id": item.get("associated_person_id"),
+                })
+            return jsonify({"code": 0, "data": result, "message": "success"})
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return jsonify({"code": 1, "message": str(e)})
+
+
+@app.route("/api/gait/candidates/<crop_id>/photo", methods=["GET"])
+def get_gait_candidate_photo(crop_id):
+    """返回指定步态候选截图。"""
+    try:
+        fpath = os.path.join(os.path.dirname(__file__), "data", "gait_crops", f"{crop_id}.jpg")
+        if not os.path.isfile(fpath):
+            return jsonify({"code": 1, "message": "文件不存在"}), 404
+        return send_file(fpath, mimetype="image/jpeg")
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return jsonify({"code": 1, "message": str(e)})
+
+
+@app.route("/api/gait/associate", methods=["POST"])
+def associate_gait_candidate():
+    """将出门步态候选与已知人员关联 → 把预存 gait embedding 入库。
+
+    JSON body: {"crop_id": "gait_20260731_120000_000000", "person_id": 43}
+    """
+    try:
+        data = request.get_json() or {}
+        crop_id = data.get("crop_id", "")
+        person_id = data.get("person_id")
+        if not crop_id or person_id is None:
+            return jsonify({"code": 1, "message": "缺少 crop_id 或 person_id"})
+        person_id = int(person_id)
+
+        # 从内存或磁盘定位候选
+        candidate = None
+        with _gait_candidates_lock:
+            for item in _gait_candidates:
+                if item["id"] == crop_id:
+                    candidate = item
+                    break
+        if candidate is None:
+            return jsonify({"code": 1, "message": f"候选不存在: {crop_id}"}), 404
+
+        emb_path = candidate["embedding_path"]
+        if not os.path.isfile(emb_path):
+            return jsonify({"code": 1, "message": "embedding 文件不存在"}), 404
+        emb = np.load(emb_path).astype(np.float32)
+
+        stored = person_db.store_sample_dedup(
+            person_id, emb,
+            det_score=0.0,
+            source="manual",
+            sample_type="gait",
+        )
+
+        # 标记已关联
+        with _gait_candidates_lock:
+            for item in _gait_candidates:
+                if item["id"] == crop_id:
+                    item["associated"] = True
+                    item["associated_person_id"] = person_id
+                    break
+
+        if stored:
+            person = person_db.get_person_by_id(person_id)
+            name = person.get("name", str(person_id)) if person else str(person_id)
+            return jsonify({"code": 0, "message": f"已关联 {name}"})
+        else:
+            return jsonify({"code": 0, "message": "样本重复，已跳过"})
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return jsonify({"code": 1, "message": str(e)})
+
 
 @app.route("/api/faces/photo/<int:person_id>", methods=["GET"])
 def get_face_photo(person_id):

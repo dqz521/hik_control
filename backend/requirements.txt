@@ -9,6 +9,8 @@ requests==2.31.0
 paho-mqtt==1.6.1
 # YOLO 人体检测 + YOLO11-pose 骨骼（GPU: torch cu13 自带 CUDA 库）
 ultralytics>=8.1.0
+# OpenGait SkeletonGait 步态识别
+einops>=0.7.0
 # InsightFace 人脸识别
 insightface>=0.7.3
 # GPU 推理：onnxruntime-gpu 1.23 需 CUDA 12 库（与 torch cu13 共存）

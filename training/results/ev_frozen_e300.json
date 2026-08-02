@@ -1,0 +1,36 @@
+{
+  "tag": "ev_frozen_e300",
+  "model": "/opt/hik_control/finetune_data/sbs_runs/ev_frozen_e300/model_final.pth",
+  "n_gallery": 281,
+  "n_query": 70,
+  "closed_set": {
+    "rank1": 0.8285714285714286,
+    "rank5": 0.9,
+    "mAP": 0.392720061846522
+  },
+  "threshold": {
+    "same_min": -0.20006874203681946,
+    "same_mean": 0.27309194844190465,
+    "cross_max": 0.6329439282417297,
+    "cross_mean": 0.11713732431177605,
+    "margin": -0.8330126702785492,
+    "recall_at_current_thr": 0.0943952802359882,
+    "far_at_current_thr": 0.0007505495094622848,
+    "recommended_thr": 0.22258523106575012,
+    "recall_at_recommended": 0.5722713864306784,
+    "far_at_recommended": 0.18704765989385086
+  },
+  "events": {
+    "n_query_same_event": 46,
+    "same_event_rank1": 0.6956521739130435,
+    "cos_same_event": 0.607065273469071,
+    "cos_cross_event_same_person": 0.4950669524925096,
+    "cos_cross_person": 0.4603330569607871
+  },
+  "open_set": {
+    "n_distractor": 1000,
+    "max_sim_p95": 0.9999998807907104,
+    "FAR@0.55": 0.389,
+    "FAR@0.22": 0.999
+  }
+}

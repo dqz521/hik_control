@@ -14,6 +14,7 @@ SAMPLE_DEDUP_SIM = 0.65
 # 自动来源样本配额（手工注册来源不受此限）
 MAX_AUTO_FACE_SAMPLES = 10
 MAX_AUTO_REID_SAMPLES = 20
+MAX_AUTO_GAIT_SAMPLES = 15
 
 DB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 PERSON_DB_PATH = os.path.join(DB_DIR, "personnel.db")
@@ -540,8 +541,14 @@ def store_sample_dedup(person_id, embedding, det_score=0.0, source="",
 
     if max_keep is None:
         if source in ("auto_cross", "door_cam", "door_bind", "door_verify"):
-            max_keep = (MAX_AUTO_FACE_SAMPLES if sample_type == "face"
-                        else MAX_AUTO_REID_SAMPLES)
+            if sample_type == "face":
+                max_keep = MAX_AUTO_FACE_SAMPLES
+            elif sample_type == "reid":
+                max_keep = MAX_AUTO_REID_SAMPLES
+            elif sample_type == "gait":
+                max_keep = MAX_AUTO_GAIT_SAMPLES
+            else:
+                max_keep = MAX_AUTO_REID_SAMPLES
         else:
             max_keep = 50
 

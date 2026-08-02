@@ -41,3 +41,12 @@ logs/
 *.mp4
 *.avi
 *.mov
+
+# 训练数据与大权重文件（不入库）
+training/label_data/
+training/acceptance/
+training/_crops/
+backend/models/*.pth
+backend/models/*.pt
+backend/yolov8n-seg.pt
+date/

@@ -113,8 +113,8 @@ class SkeletonGaitRecognizer:
                 tensor = tensor.cuda(non_blocking=True)
 
             with torch.no_grad():
-                result = self._model([tensor, None, None, None,
-                                      [T]])
+                result = self._model([[tensor], None, None, None,
+                                      None])
                 feat = result["inference_feat"]["embeddings"]
 
             feat = feat.detach().float().cpu().numpy().reshape(-1)

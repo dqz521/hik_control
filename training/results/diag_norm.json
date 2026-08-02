@@ -1,0 +1,29 @@
+{
+  "tag": "diag_norm",
+  "model": "/opt/hik_control/finetune_data/sbs_runs/diag_norm/model_final.pth",
+  "n_gallery": 281,
+  "n_query": 70,
+  "closed_set": {
+    "rank1": 0.14285714285714285,
+    "rank5": 0.4142857142857143,
+    "mAP": 0.10446126684277825
+  },
+  "threshold": {
+    "same_min": 0.980583131313324,
+    "same_mean": 0.9974330413423573,
+    "cross_max": 0.9999077916145325,
+    "cross_mean": 0.9968092308979805,
+    "margin": -0.019324660301208496,
+    "recall_at_current_thr": 1.0,
+    "far_at_current_thr": 1.0,
+    "recommended_thr": 0.998993456363678,
+    "recall_at_recommended": 0.28023598820059,
+    "far_at_recommended": 0.17712968423309924
+  },
+  "open_set": {
+    "n_distractor": 1000,
+    "max_sim_p95": 0.9999993503093719,
+    "FAR@0.55": 1.0,
+    "FAR@1.00": 0.968
+  }
+}

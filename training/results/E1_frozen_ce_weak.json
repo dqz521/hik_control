@@ -1,0 +1,36 @@
+{
+  "tag": "E1_frozen_ce_weak",
+  "model": "/opt/hik_control/finetune_data/sbs_runs/E1_frozen_ce_weak/model_final.pth",
+  "n_gallery": 281,
+  "n_query": 70,
+  "closed_set": {
+    "rank1": 0.18571428571428572,
+    "rank5": 0.4857142857142857,
+    "mAP": 0.11448885913007599
+  },
+  "threshold": {
+    "same_min": 0.9915255904197693,
+    "same_mean": 0.9987119183076166,
+    "cross_max": 0.999942421913147,
+    "cross_mean": 0.9983524211174054,
+    "margin": -0.008416831493377686,
+    "recall_at_current_thr": 1.0,
+    "far_at_current_thr": 1.0,
+    "recommended_thr": 0.9990921020507812,
+    "recall_at_recommended": 0.4837758112094395,
+    "far_at_recommended": 0.3660001072213585
+  },
+  "events": {
+    "n_query_same_event": 46,
+    "same_event_rank1": 0.021739130434782608,
+    "cos_same_event": 0.9993767997492915,
+    "cos_cross_event_same_person": 0.9994853028229305,
+    "cos_cross_person": 0.9998105951717922
+  },
+  "open_set": {
+    "n_distractor": 1000,
+    "max_sim_p95": 0.9999997645616532,
+    "FAR@0.55": 1.0,
+    "FAR@1.00": 0.989
+  }
+}

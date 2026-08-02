@@ -1,0 +1,36 @@
+{
+  "tag": "ev_notri_e120",
+  "model": "/opt/hik_control/finetune_data/sbs_runs/ev_notri_e120/model_final.pth",
+  "n_gallery": 281,
+  "n_query": 70,
+  "closed_set": {
+    "rank1": 0.6571428571428571,
+    "rank5": 0.8571428571428571,
+    "mAP": 0.2767459713855519
+  },
+  "threshold": {
+    "same_min": -0.09268134087324142,
+    "same_mean": 0.2631229237751072,
+    "cross_max": 0.5679918527603149,
+    "cross_mean": 0.1872620939541411,
+    "margin": -0.6606731936335564,
+    "recall_at_current_thr": 0.015732546705998034,
+    "far_at_current_thr": 0.00021444271698922425,
+    "recommended_thr": 0.24215713143348694,
+    "recall_at_recommended": 0.5486725663716814,
+    "far_at_recommended": 0.2670347933308315
+  },
+  "events": {
+    "n_query_same_event": 46,
+    "same_event_rank1": 0.5434782608695652,
+    "cos_same_event": 0.43425922646470694,
+    "cos_cross_event_same_person": 0.4067204652088029,
+    "cos_cross_person": 0.4232015690633229
+  },
+  "open_set": {
+    "n_distractor": 1000,
+    "max_sim_p95": 0.9999998807907104,
+    "FAR@0.55": 0.129,
+    "FAR@0.24": 0.993
+  }
+}

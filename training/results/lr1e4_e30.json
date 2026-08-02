@@ -1,0 +1,29 @@
+{
+  "tag": "lr1e4_e30",
+  "model": "/opt/hik_control/finetune_data/sbs_runs/lr1e4_e30/model_final.pth",
+  "n_gallery": 281,
+  "n_query": 70,
+  "closed_set": {
+    "rank1": 0.21428571428571427,
+    "rank5": 0.44285714285714284,
+    "mAP": 0.11591306629617638
+  },
+  "threshold": {
+    "same_min": 0.9889399409294128,
+    "same_mean": 0.9979444160808387,
+    "cross_max": 0.9999263286590576,
+    "cross_mean": 0.9974331865615897,
+    "margin": -0.010986387729644775,
+    "recall_at_current_thr": 1.0,
+    "far_at_current_thr": 1.0,
+    "recommended_thr": 0.9985663890838623,
+    "recall_at_recommended": 0.46804326450344147,
+    "far_at_recommended": 0.3463785986168445
+  },
+  "open_set": {
+    "n_distractor": 1000,
+    "max_sim_p95": 0.9999994665384293,
+    "FAR@0.55": 1.0,
+    "FAR@1.00": 0.989
+  }
+}

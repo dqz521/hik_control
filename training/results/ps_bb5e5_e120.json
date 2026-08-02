@@ -1,0 +1,36 @@
+{
+  "tag": "ps_bb5e5_e120",
+  "model": "/opt/hik_control/finetune_data/sbs_runs/ps_bb5e5_e120/model_final.pth",
+  "n_gallery": 281,
+  "n_query": 70,
+  "closed_set": {
+    "rank1": 0.8428571428571429,
+    "rank5": 0.9428571428571428,
+    "mAP": 0.4947644212160513
+  },
+  "threshold": {
+    "same_min": -0.1325056254863739,
+    "same_mean": 0.28573316386874514,
+    "cross_max": 0.5802153944969177,
+    "cross_mean": 0.08844173381539028,
+    "margin": -0.7127210199832916,
+    "recall_at_current_thr": 0.09242871189773845,
+    "far_at_current_thr": 0.00021444271698922425,
+    "recommended_thr": 0.17898967862129211,
+    "recall_at_recommended": 0.6941986234021632,
+    "far_at_recommended": 0.1989492306867528
+  },
+  "events": {
+    "n_query_same_event": 46,
+    "same_event_rank1": 0.782608695652174,
+    "cos_same_event": 0.6035865862732348,
+    "cos_cross_event_same_person": 0.4827439308166504,
+    "cos_cross_person": 0.408583530996527
+  },
+  "open_set": {
+    "n_distractor": 1000,
+    "max_sim_p95": 0.9999998837709427,
+    "FAR@0.55": 0.363,
+    "FAR@0.18": 1.0
+  }
+}

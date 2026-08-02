@@ -2,15 +2,15 @@
 
 ## 1. 项目概览
 
-`hik_control` 是面向单入口门禁的视觉识别与门禁控制系统。系统用摄像头主码流做玻璃门状态检测、人体追踪、门线跨越判定、人脸/ReID 识别，同时轮询海康 DS-K1T341M 门禁设备的验证事件，把**门禁身份**与**视觉跨越轨迹**关联绑定，实现自举式身份标注。
+`hik_control` 是面向单入口门禁的视觉识别与门禁控制系统。系统用摄像头主码流做玻璃门状态检测、人体追踪、门线跨越判定、人脸/ReID/步态 多模态识别，同时轮询海康 DS-K1T341M 门禁设备的验证事件，把**门禁身份**与**视觉跨越轨迹**关联绑定，实现自举式身份标注。
 
 - **后端**：Python / Flask / Flask-SocketIO / OpenCV / SQLite，端口 **10110**
 - **前端**：Angular 17 / TypeScript / RxJS / socket.io-client，Hash 路由
 - **人体检测**：YOLOv8n（仅 person 类）
 - **姿态检测**：YOLO11n-pose（COCO 17 关键点）
 - **人脸识别**：InsightFace `buffalo_l`（SCRFD + ArcFace，512 维特征）
-- **行人 ReID**：FastReID SBS R50-IBN ONNX（2048 维特征, Market1501 mAP 89.3）
-- **步态识别**：SkeletonGait GREW 权重（待集成）
+- **行人 ReID**：FastReID SBS R50-IBN **自定义微调** ONNX（2048 维特征；官方 Market1501 权重 + 351 张人工标注微调，同事件 rank-1 78.3%，见"微调数据集采集"五~八节）
+- **步态识别**：SkeletonGait GREW 权重（DeepGaitV2，4096 维特征，出门兜底 + 出门候选人工关联）
 - **设备**：摄像头 DS-2CD1345V2（RTSP）、门禁 DS-K1T341M（RTSP + ISAPI）、NVR DS-7908N-R4（192.168.0.29）
 - **数据库**：`backend/data/door_events.db`、`backend/data/personnel.db`
 - **GPU**：NVIDIA RTX 4060 Ti 8GB
@@ -28,7 +28,8 @@
 app.py / rtsp_capture_loop()          ← 主视频循环线程
   ├─ GlassDoorDetector.detect()        门状态 3 ROI + 七项评分
   ├─ PersonTracker.process_frame()     YOLO 检测→质心追踪→门线状态机→跨越事件
-  ├─ PersonTracker.collect_reid_samples()  逐帧采集 OSNet 外观特征
+  ├─ PersonTracker.collect_reid_samples()  逐帧采集 FastReID 外观特征
+  ├─ PersonTracker._collect_pose_samples()  逐帧采集 Pose 签名 + 时序步态关键点
   ├─ correlator.collect_reid_samples() + tick()  推进验证会话
   ├─ person_tracker.run_live_detection()     实时人脸+姿态（每15帧一次）
   └─ 编码主帧 / Debug 帧（懒加载）→ MJPEG + Socket.IO 推送
@@ -44,6 +45,8 @@ Angular 前端（Flask 托管 dist/browser）
   /             DoorControlComponent   监控面板
   /door-stream  DoorStreamComponent    门禁取流与抓拍注册
   /faces        FaceManagementComponent 人员与人脸管理
+  /reid-link    ReidLinkComponent      ReID 开门截图人工关联
+  /gait-link    GaitLinkComponent      出门步态候选人工关联
   /logs         LogViewerComponent     后端日志
 ```
 
@@ -65,12 +68,13 @@ door_detector   = GlassDoorDetector()
 person_tracker  = PersonTracker()
 face_recognizer = FaceRecognizer()
 reid_recognizer = ReIDRecognizer()
+gait_recognizer = GaitRecognizer()
 person_tracker.face_recognizer = face_recognizer   # 注入
 person_tracker.reid_recognizer = reid_recognizer   # 注入
-door_capture    = DoorCapture(DOOR_DEVICE_CONFIG, face_recognizer)
+person_tracker.gait_recognizer = gait_recognizer   # 注入
+door_capture    = DoorCapture(DOOR_DEVICE_CONFIG, face_recognizer, reid_recognizer)
 door_event_poller = DoorEventPoller(DOOR_DEVICE_CONFIG)
-correlator      = VerificationCorrelator(person_tracker,
-                    door_capture=door_capture, reid_recognizer=reid_recognizer)
+correlator      = VerificationCorrelator(door_capture=door_capture, face_recognizer=face_recognizer)
 ```
 
 ---
@@ -79,6 +83,8 @@ correlator      = VerificationCorrelator(person_tracker,
 
 | 版本 | 日期 | 关键变更 |
 |---|---|---|
+| v4.17 | 08-02 | **ReID 微调模型上线**：发现现网 sbs_r50_ibn.onnx 为坏件（与真模型特征无关），替换为官方权重+351张人工标注微调版（同事件 rank-1 10.9%→78.3%）；清理坏模型遗留 reid 图库样本；修复 onnxruntime-gpu 被 CPU 版覆盖 |
+| v4.16 | 08-02 | SkeletonGait 步态识别集成：出门兜底识别、正面进入人脸确认时自举、新增步态关联页 |
 | v4.15 | 07-31 | ReID 采样翻倍(10→30帧)、出门阈值降低(0.65→0.55)、reid_crops 保留1000张 |
 | v4.14 | 07-31 | 门禁抓拍关联已知人员、开门截图用原始帧(无HUD)、ReID下拉暗色主题 |
 | v4.13 | 07-31 | Pose 识别禁用(权重归零)、防污染护栏完善 |
@@ -87,18 +93,209 @@ correlator      = VerificationCorrelator(person_tracker,
 | v4.10 | 07-31 | 手动 ReID 上传、reid_recognizer 多模型架构(.pth/.onnx) |
 | v4.9 | 07-31 | 自举防污染：无主脸拦截所有 auto_cross 样本 |
 
-## 微调数据集采集
+## 微调数据集采集（批量管线）
+
+### 一、自动化采集管线（`deploy/auto_collect.py`）
+
+NVR 回放批量下载 → YOLOv8n 人体检测 → 删除源 mp4，4 线程并行下载。
+
+```bash
+# 一次性下载最近 N 个工作日的有效时段录像并提取人体框
+cd /opt/hik_control/backend
+SP=.venv/lib/python3.10/site-packages/nvidia
+LD_LIBRARY_PATH=$SP/cublas/lib:$SP/cudnn/lib:$SP/cuda_runtime/lib:$SP/cufft/lib:... \
+PYTHONUNBUFFERED=1 .venv/bin/python3 ../deploy/auto_collect.py --days 44 --workers 4
+```
+
+**流程**：
+```text
+NVR RTSP 回放 (08:50-09:10 / 17:30-17:35, 工作日)
+  ↓ ffmpeg 探测 8s 确认有录像（无录像快速跳过，避免卡死 20 分钟）
+  ↓ 4 线程并行下载 (NVR 支持多路回放)
+  ↓ YOLOv8n 检测人体框 (classes=[0], conf=0.4, 帧间隔5, 原始分辨率保存)
+  ↓ 删除 mp4 源文件（节省磁盘）
+manual_body/  ← 人体框累积目录
+```
+
+**关键参数**（脚本顶部 `TIME_WINDOWS` / `FRAME_SKIP` / `MIN_BODY_H`）：
+| 参数 | 值 | 说明 |
+|---|---|---|
+| `TIME_WINDOWS` | `[("08:50","09:10",1200), ("17:30","17:35",300)]` | 上班/下班时段 |
+| `TRACK_ID` | 301 | NVR D3 通道 |
+| `FRAME_SKIP` | 5 | 每 5 帧检测一次 |
+| `YOLO_CONF` | 0.4 | 检测置信度 |
+| `workers` | 4 | 并行下载线程数 |
+
+> ⚠️ **NVR 时间格式坑**：RTSP 回放 URL 的 starttime/endtime 必须是 `HHMMSS`（`085000`），写成 `HHMM`（`0850`）会返回 400。
+> ⚠️ **NVR 保留期**：DS-7908N-R4 默认只保留 ~1-2 个月录像，下载旧日期会"无录像"。
+
+### 二、五阶段去重清理（`deploy/dedup_pipeline.py`）
+
+YOLO-Pose（完整性/姿态）+ FastReID（外观去重）+ InsightFace（人脸校验），阈值集中在脚本顶部 `CONFIG`。
+
+```bash
+# 未标注批量清理（四阶段：时序/姿态/人脸/质量）
+.venv/bin/python3 ../deploy/dedup_pipeline.py --unlabeled
+# 标注数据完整五阶段（含 PK 采样均衡 + train_list.txt）
+.venv/bin/python3 ../deploy/dedup_pipeline.py --labeled
+```
+
+**五阶段**：
+| 阶段 | 方法 | 默认阈值 |
+|---|---|---|
+| 1. 时序去重 | 相邻帧姿态 L2 距离 + ReID 余弦相似度 | L2<30 且 sim>0.95 去一帧 |
+| 2. 姿态分组去重 | 关键点分 front/left/right/back，组内外观去重 | 组内 sim>0.92 仅留最清晰 |
+| 3. 人脸辅助校验 | face embedding 与 ID 人脸中心一致性 | sim<0.50 标记可疑 |
+| 4. 质量过滤 | 尺寸/宽高比/可见关键点/拉普拉斯模糊/置信度 | 高<100px, 宽高比0.2-0.8, 关键点≥8, LAPVAR≥60 |
+| 5. PK 采样均衡 | 每 ID×姿态组统计，少样本组过采样，生成 train_list.txt | P=16, K=4, 每姿态组≥8 |
+
+**输出**：
+```text
+clean/person_XX-姓名/   ← 干净样本（标注数据按人分目录）
+clean/manual_body/      ← 干净未标注样本
+q_discard/              ← 质量不过关（保留不删）
+suspicious/             ← 人脸校验可疑（保留不删）
+train_list.txt          ← image_path person_id pose_label（--labeled 时生成）
+dedup_report.json       ← 各阶段统计报告
+```
+
+> ⚠️ **单机位门禁数据的 ReID 特征局限**：固定机位+统一工装导致不同人 FastReID 特征高度重叠（两两余弦均值 0.84），无监督聚类无法区分人员。实测 mask 抠图会恶化特征（0.84→0.87）。**去重只能保"外观多样"，不能替代人工身份标注**。
+>
+> 📌 **更正（08-02）**：上述 0.84 是用当时的**坏 ONNX** 测得；正确的微调模型跨人余弦均值约 0.41、同事件约 0.60。结论方向不变（跨天换装仍难区分），但同日同衣场景微调后已可用。
+
+### 三、人工标注
+
+**网页版**：Flask :10111（`deploy/label_tool.py` + `label_tool.html`）
+```bash
+/opt/hik_control/backend/.venv/bin/python3 /opt/hik_control/deploy/label_tool.py
+# 浏览器 http://192.168.0.77:10111
+```
+- 点图选中 → 数字键 1-9 / 点人名分配 → 自动跳下一个
+- 已标注模式：查看人员图片 + 批量勾选删除
+- NVR 下载 Tab：选日期范围 → 远端后台执行 auto_collect → 阶段/百分比实时显示 → 可停止
+- 📥 下载训练集：打包 person_* + manual_body 为 zip
+
+**本地 Qt 客户端**（`deploy/label_client.pyw`，Windows PyQt5）：
+- 全量下载数据集到本地 `label_data/` → 本地标注秒响应 → 📤 同步回服务器
+- 双击人名查看已标注图片 + 批量删除
+- 5 页预加载缓存
+- 运行：`python label_client.pyw`（Python 3.13，需 PyQt5 + requests）
+
+### 四、目录结构（finetune_data/）
 
 ```text
-D3 通道 (NVR 192.168.0.29:301) RTSP 实时流
-  ↓ cron 定时: 工作日 08:30-09:00 / 17:25-17:35
-  ↓ YOLO 人体检测 + InsightFace 人脸自动标注
 finetune_data/
-  ├── train/person_XX/    自动标注人体框
-  ├── faces/person_XX/    自动标注人脸
-  ├── manual_body/        背面人体框(需人工分类)
-  └── manual_face/        未识别人脸(需人工分类)
+  videos/             ← 处理中临时 mp4（处理完删除）
+  manual_body/        ← 待标注人体框（客户端/网页版下载源）
+  manual_body_XXk_backup/  ← 原图备份（不删，按批次命名）
+  clean/              ← 五阶段管线输出
+  person_XX-姓名/     ← 已标注样本（body/ 人体框, face/ 人脸）
+  labeled_reid/       ← 人工标注训练集（person_XX-姓名/body/，SBS 微调输入）
+  sbs_runs/           ← 微调产出（<run>/model_final.pth + _eval/ 评估JSON + _export/ 导出ONNX）
+  acceptance/         ← 验收标注视频
+  discard_body/ dup_discard/  ← 不完整/重复（保留不删）
+  reid/               ← 特征 JSON
 ```
+
+### 五、SBS R50-IBN 微调训练（生产模型，`training/train_sbs_finetune.py`）
+
+基于 FastReID 官方 `market_sbs_R50-ibn.pth` 微调，训练/评估/导出全部在服务器执行（本地 Windows 无 torch；本机仅用于下载权重与编写脚本）。
+
+```bash
+# 0. 环境（一次性）
+#    权重: 本机外网下载后上传 /opt/hik_control/backend/models/market_sbs_R50-ibn.pth
+#    https://github.com/JDAI-CV/fast-reid/releases/download/v0.1.1/market_sbs_R50-ibn.pth
+#    (GitHub 直连慢可用 gh-proxy 加速: https://gh-proxy.com/<原URL>)
+git clone --depth 1 https://github.com/JDAI-CV/fast-reid.git /opt/fast-reid
+/opt/hik_control/backend/.venv/bin/pip install yacs termcolor tabulate cloudpickle scikit-learn prettytable tqdm
+
+# 1. 标注数据上传（本地执行）→ /opt/hik_control/finetune_data/labeled_reid/
+python deploy/upload_labeled.py
+
+# 2. 训练（服务器）
+cd /opt/hik_control/backend
+.venv/bin/python3 /opt/hik_control/training/train_sbs_finetune.py \
+    --run-name ps_bb5e5_e120 --class-mode person --cls-layer Linear \
+    --lr 1e-3 --lr-backbone 5e-5 --epochs 120 --batch-p 4
+
+# 3. 评估（同一划分 seed=42；--ckpt 评 pth，--onnx 评 onnx）
+.venv/bin/python3 /opt/hik_control/training/eval_reid.py --ckpt /opt/hik_control/finetune_data/sbs_runs/<run>/model_final.pth --tag <run>
+.venv/bin/python3 /opt/hik_control/training/eval_reid.py --onnx <model>.onnx --tag <tag>
+
+# 4. 超参扫描（6 组串行训练+评估，日志 sbs_runs/sweep.log）
+bash /opt/hik_control/training/sweep_sbs.sh
+
+# 5. 导出单文件 ONNX（内置数值校验 cos>0.999）
+.venv/bin/python3 /opt/hik_control/training/export_sbs_onnx.py \
+    --ckpt /opt/hik_control/finetune_data/sbs_runs/ps_bb5e5_e120/model_final.pth \
+    --out  /opt/hik_control/finetune_data/sbs_runs/_export/sbs_r50_ibn_ft.onnx
+```
+
+**关键实现要点**：
+| 项 | 设置 |
+|---|---|
+| 数据划分 | 固定 seed=42，每人留出 max(1, 20%) 作 query（<4 张全进 train），train 集评估时兼作 gallery；train/eval 脚本共用同一 `make_split()` |
+| 输入 | **fastreid 约定 0-255**（`ToTensor()` 后 `×255`，模型内部减 [123.7,116.3,103.5]） |
+| 增强 | RandomResizedCrop(0.65~1.0) + 翻转 + 旋转±5° + ColorJitter + RandomErasing(p=0.5) |
+| 损失 | CE(label_smoothing=0.1) + triplet（**归一化余弦距离 + hinge margin 0.3**；官方 soft-margin 未归一化在小数据上诱导锥形坍缩） |
+| 采样 | PK 采样 P=4×K=4（batch 16，8GB 显卡与生产共存的安全值） |
+| 优化 | Adam(wd 5e-4)，heads lr=1e-3、backbone lr=×0.1（`--lr-backbone` 可单独指定），warmup 2ep + cosine，AMP |
+| `--class-mode` | `person`（默认，类=人）/ `event`（类=人×当次穿着，203 类） |
+| 官方权重加载 | 需键名 remap `heads.bnneck.*`→`heads.bottleneck.0.*`，分类头 `heads.weight` 跳过 |
+
+> 旧 `deploy/train_reid.py`（OSNet x0.5）为历史版本，已被本管线取代。
+
+### 六、评估方法与本次选型结果（2026-08-02）
+
+`eval_reid.py` 一次输出三类指标：
+
+- **闭集**：Rank-1 / Rank-5 / mAP（query=留出集，gallery=train 集）
+- **事件级分解（选型主指标）**：同事件（同人同日同衣）rank-1，余弦分层 [同事件 / 同人跨事件 / 跨人] —— 对应生产"当天进↔当天出"的匹配场景
+- **开集 FAR**：manual_body 抽 1000 张作未知 query 的误识率（**会被高估**，见踩坑 8）
+
+| 模型 | 类目标 | backbone lr | Rank-1 | 同事件 rank-1 | cos[同事件/同人跨事件/跨人] |
+|---|---|---|---|---|---|
+| **ps_bb5e5_e120（选定）** | person | 5e-5 | **84.3%** | **78.3%** | 0.604 / 0.483 / 0.409 |
+| fix_check（10ep 验证组） | event | 1e-5 | 81.4% | 73.9% | 0.582 / 0.478 / 0.429 |
+| ev_bb1e5_e120 | event | 1e-5 | 82.9% | 71.7% | 0.535 / 0.436 / 0.388 |
+| ev_bb5e5_e120 | event | 5e-5 | 81.4% | 69.6% | 0.487 / 0.413 / 0.394 |
+| ev_frozen_e300（冻 backbone） | event | 0 | 82.9% | 69.6% | 0.607 / 0.504 / 0.460 |
+| ev_notri_e120（无 triplet） | event | 5e-5 | 65.7% | 54.3% | 0.434 / — / 0.423 |
+| ev_bb1e4_e60（lr 过大） | event | 1e-4 | 61.4% | 47.8% | 0.475 / — / 0.419 |
+| 官方权重（PyTorch 正确路径） | — | — | 75.7% | 65.2% | 0.702 / 0.611 / 0.590 |
+| 现网坏 ONNX（原生产） | — | — | 20.0% | 10.9% | 0.888 / 0.896 / 0.911（倒挂） |
+
+- person 级最终胜出：修复输入尺度后跨天穿着的余弦也被拉起（0.483），图库更通用；event 级可作为后续数据量增大后的对照。
+- 选型结论已部署：`ps_bb5e5_e120` 导出的 ONNX 覆盖 `backend/models/sbs_r50_ibn.onnx`（坏件备份 `.broken_bak`），`MATCH_THRESHOLD` 维持 0.55（同事件 recall≈67%；生产图库小，实际 FAR 低于评估值）。
+- 评估 JSON 存档：本地 `training/results/`（17 个），服务器 `finetune_data/sbs_runs/_eval/`。
+
+### 七、验收视频（`training/annotate_video_reid.py`）
+
+随机下载 NVR 一段录像（工作日 08:50-09:10 或 17:28-17:33 窗口）→ YOLOv8n 逐帧检测 → IoU 简易跟踪（滑窗均值 embedding 防抖）→ 微调 ONNX 识别 → **大字标注**（文泉驿字体，命中=绿框+姓名+分数，未命中=红框"陌生人"）→ 输出 mp4。
+
+```bash
+# 服务器执行：随机下载并标注
+cd /opt/hik_control/backend
+.venv/bin/python3 /opt/hik_control/training/annotate_video_reid.py \
+    --download --onnx /opt/hik_control/backend/models/sbs_r50_ibn.onnx --threshold 0.55
+# 或指定已有录像
+.venv/bin/python3 /opt/hik_control/training/annotate_video_reid.py \
+    --video /opt/hik_control/finetune_data/videos/xxx.mp4 --onnx ... --threshold 0.55
+# 输出 /opt/hik_control/finetune_data/acceptance/*_labeled.mp4（mp4v 体积大，可转 H.264 再拉回）
+```
+
+### 八、踩坑记录（2026-08-02 ReID 微调）
+
+1. **现网 ONNX 是坏件，且潜伏已久**：部署的 `sbs_r50_ibn.onnx` 与官方 PyTorch 模型特征余弦 ≈ -0.09（完全无关），此前所有"ReID 效果差"的结论（含本 README 旧版 0.84 重叠说）都建立在坏件上。**教训：替换/导出模型后第一件事——同图比对新旧模型 embedding 余弦（应 >0.999），再谈指标。**
+2. **fastreid 输入是 0-255 尺度**：模型内 `pixel_mean=[123.675,116.28,103.53]`，训练必须 `ToTensor() 后 ×255`。误喂 0-1 时输入近乎常数（残差仅 0.017），模型照样能背到 train acc 84~100%（可怕），但 backbone BN running stats 被垃圾输入污染，导出即废——所有特征"锥形坍缩"（两两余弦≈1.0）。
+3. **fastreid 版本键名差异**：官方 ckpt 的 `heads.bnneck.*` 在当前 master 代码里是 `heads.bottleneck.0.*`，直接 load 会静默跳过 BNNeck（strict=False 时不报错！），分类头之外的所有 missing/unexpected 键都必须逐个解释。
+4. **fastreid `losses()` 依赖 EventStorage**：内部 `log_accuracy` 调 `get_event_storage()`，离开其 Trainer 直接调用会 assert 失败，训练循环需 `with EventStorage():` 包裹。
+5. **torch 2.x dynamo 导出拆外部权重**：`torch.onnx.export` 默认新版导出器会生成 `model.onnx`(0.4MB) + `model.onnx.data`(94MB)，生产单文件加载会失败；需 `onnx.save_model(..., save_as_external_data=False)` 合并。
+6. **`pip install -r requirements.txt` 会把 onnxruntime-gpu 覆盖成 CPU 版**（两个包同名命名空间，后装者胜），表现为推理静默回退 CPU。部署后检查 `ort.get_available_providers()`，必要时 `--force-reinstall --no-deps onnxruntime-gpu==<同版本>`。
+7. **`pkill -f` 会匹配自身命令行**：SSH 远程命令串里含进程名时，`pkill -f xxx` 把执行它的 shell 一并杀掉（ssh  exit 255 且无输出）。用 `'[x]xx'` 括号写法避免自匹配。
+8. **"开集 FAR"指标被高估**：manual_body 干扰集是未标注的**本楼人员**（含 29 个已知人员的未标注照片），算出的 FAR 把"正确认出已知人"也计为误识。选型以同事件 rank-1 + 余弦分层为主，开集 FAR 仅作参考。
+9. **NVR RTSP 回放下载慢于实时 + ffmpeg 被杀缺 moov**：5 分钟片段实际要 6~12 分钟；`subprocess timeout` 硬杀 ffmpeg 会留下无 moov 的废文件。用 `timeout -s INT <秒> ffmpeg ...`——SIGINT 让 ffmpeg 写完 moov 再退出。
+10. **跨季换装下 person 级 ReID 目标部分不可学**：同一人 3 月羽绒服 vs 6 月 T 恤，外观信号被穿着主导。评估要拆"同事件（同衣）/跨事件（跨衣）"分别看——生产用的是同日进出匹配，同衣指标才是选型依据；跨天身份交给 人脸+步态+门禁事件 链路。
 
 ---
 
@@ -138,12 +335,16 @@ finetune_data/
 | `face_sample_max` | 5 | 单轨迹人脸投票候选数 |
 | `harvest_threshold` | 0.55 | 高分自举阈值（高于 match 0.42） |
 | `reid_id_threshold` | 0.65 | ReID 身份判定阈值（高于 reid match 0.55） |
+| `reid_id_threshold_exit` | 0.55 | 出门时降低 ReID 阈值 |
+| `gait_id_threshold` | 0.55 | Gait 身份判定阈值 |
+| `gait_min_frames` | 20 | 步态识别最少时序关键点帧数 |
+| `gait_max_frames` | 60 | 单轨迹步态关键点缓存上限 |
 | `pose_sample_interval/max` | 10 帧 / 5 | Pose 签名采集周期与轨迹缓存数 |
-| `pose_id_threshold` | 0.90 | Pose 身份判定阈值（弱特征用高阈值） |
-| `fusion_w_enter` | face 0.28 / reid 0.14 / pose 0.03 | 入门融合权重 |
-| `fusion_w_exit` | face 0.12 / reid 0.25 / pose 0.08 | 出门融合权重（ReID/Pose 上调） |
+| `pose_id_threshold` | 0.90 | Pose 身份判定阈值（弱特征用高阈值，**当前禁用**） |
+| `fusion_w_enter` | face 0.28 / reid 0.14 / gait 0.05 / pose 0.0 | 入门融合权重 |
+| `fusion_w_exit` | face 0.12 / reid 0.25 / gait 0.08 / pose 0.0 | 出门融合权重（ReID/Gait 上调，Pose 禁用） |
 
-每条 `tracks[tid]` 轨迹字段：`centroid`、`bbox`、`conf`、`last_seen/first_seen`、`path`(deque 60 点)、`color`、`zone`(outside/inside/middle)、`side`(稳定侧，不含 middle)、`pending_side`、`pending_count`、`last_event_ts`、`direction`(enter/exit)、`name`、`person_id`、`reid_samples`(≤80)、`face_samples`(≤5，投票候选)、`pose_samples`(≤5，骨骼签名)、`identity_source`、`identity_score`、`fusion`。
+每条 `tracks[tid]` 轨迹字段：`centroid`、`bbox`、`conf`、`last_seen/first_seen`、`path`(deque 60 点)、`color`、`zone`(outside/inside/middle)、`side`(稳定侧，不含 middle)、`pending_side`、`pending_count`、`last_event_ts`、`direction`(enter/exit)、`name`、`person_id`、`reid_samples`(≤80)、`face_samples`(≤5，投票候选)、`pose_samples`(≤5，骨骼签名)、`gait_kpts`(deque 60 帧 COCO17 关键点)、`gait_score`、`gait_harvested`、`identity_source`、`identity_score`、`fusion`。
 
 > 跨越判定 = 稳定侧翻转 + 连续 2 帧确认 + 1s 冷却；middle 带只更新显示、不改稳定侧。
 
@@ -159,13 +360,16 @@ finetune_data/
 | | det_size / det_thresh | 320×320 / 0.3 |
 | | `_gallery_ttl` | 30s（图库缓存） |
 | `ReIDRecognizer` | `MATCH_THRESHOLD` | 0.55 |
-| | 输入尺寸 | 256×128 |
+| | 输入尺寸 | 384×128 |
+| `GaitRecognizer` | `MATCH_THRESHOLD` | 0.55 |
+| | 输入 | (T,17,3) COCO 关键点序列，T≥20 |
+| | 输出 | 4096-dim 归一化 embedding |
 | `DoorCapture` | `_capture_interval` | 5s 自动抓拍 |
 | | 抓拍 det 阈值 / 去重阈值 / 反哺阈值 | 0.45 / 0.55 / 0.55 |
 | `DoorEventPoller` | 轮询周期 | 2s（`major=5, minor=75/38`，仅记录+即时采样） |
 | `person_db.store_sample_dedup` | `SAMPLE_DEDUP_SIM` | 0.65（样本去重） |
-| | 自动来源配额 | face ≤10 / reid ≤20 每人 |
-| 融合分数 | 权重 | `door×0.55 + face×0.30 + reid×0.15`（绑定停用后 door 恒为 0） |
+| | 自动来源配额 | face ≤10 / reid ≤20 / gait ≤15 每人 |
+| 融合分数 | 权重 | `door×0.55 + face×w + reid×w + gait×w`（绑定停用后 door 恒为 0，w 见 3.2） |
 
 ---
 
@@ -205,6 +409,13 @@ finetune_data/
 | `DoorStreamService` | `getCandidates/enroll(candidateId,name,dept)/pullPersons/syncToFacedb(persons)` |
 | `FaceService` | `getPersons/addPerson/registerFace/captureFace/deleteFace/reExtract` |
 
+### 4.5 关联页（ReID / Gait）
+
+用于人工校正未识别样本，把自动采集到的「人体外观」或「步态序列」绑定到已知人员：
+
+- **ReID 关联页** (`/reid-link`)：展示开门事件触发的人体框截图，选择人员后调用 `/api/reid/associate`，提取 ReID embedding 入库。
+- **步态关联页** (`/gait-link`)：展示出门事件触发的步态候选（人体截图 + 预存 gait embedding），选择人员后调用 `/api/gait/associate`，直接写入 `face_samples(sample_type='gait')`。
+
 ---
 
 ## 5. person_id 处理流程（核心）
@@ -232,34 +443,44 @@ finetune_data/
 
 ### 5.2 person_id 的识别绑定
 
-**跨越事件：轨迹级多帧人脸投票（v4.5 起，替代单帧赌博）**
+**跨越事件：多模态投票定身份（v4.16：人脸 → ReID → 步态，Pose 禁用）**
+
+系统对每一次门线跨越事件，按可靠性从高到低逐级投票，直到确定 `person_id` 或判定为陌生人：
 
 ```text
-轨迹存活期间：每 5 个处理帧对人体框上部 35% 跑一次 detect_and_embed
-→ track["face_samples"] 缓存 det_score 最高的 5 个 embedding
+轨迹存活期间：
+  每 5 个处理帧对人体框上部 35% 跑一次 detect_and_embed
+  → track["face_samples"] 缓存 det_score 最高的 5 个 embedding
+  每 10 帧跑一次 YOLO11-pose
+  → track["pose_samples"] 缓存 5 维体型比例签名（仅融合/自举，不参与身份投票）
+  → track["gait_kpts"] 缓存最近 60 帧 COCO17 关键点（归一化到 [0,1]）
 
 _check_crossings() 稳定侧翻转确认 → _create_event()
-   ├─ 候选 = 轨迹缓存样本 + 跨越瞬间补采 1 次
-   ├─ 逐个 match()（图库 = known_persons.face_embedding ∪ face_samples('face')）
-   ├─ best-of-N 投票：票数优先，平票比最高相似度
-   │    ├─ 有票 → person_id = 胜者; is_stranger=0; identity_source="face"
+   ├─ 人脸投票（v4.5）
+   │    候选 = 轨迹缓存样本 + 跨越瞬间补采 1 次
+   │    逐个 match()（图库 = known_persons.face_embedding ∪ face_samples('face')）
+   │    best-of-N：票数优先，平票比最高相似度
+   │    ├─ 有票 → person_id=胜者; identity_source="face"; is_stranger=0
    │    └─ 无票 ↓
    ├─ ReID 身份投票（v4.6 兜底，出门背对/低头场景）
-   │    轨迹 reid_samples 逐个 match()，sim ≥ 0.65 计票，同规则决胜
-   │    ├─ 有票 → person_id = 胜者; identity_source="reid"
+   │    轨迹 reid_samples[-30:] 逐个 match()，sim ≥ 阈值计票
+   │    ├─ 有票 → person_id=胜者; identity_source="reid"; is_stranger=0
    │    └─ 无票 ↓
-   ├─ Pose 骨骼签名投票（v4.7 第三级弱身份票）
-   │    轨迹 pose_samples（体型比例 5 维签名）逐个 match，sim ≥ 0.90 计票
-   │    ├─ 有票 → person_id = 胜者; identity_source="pose"
+   ├─ Gait 步态投票（v4.16 兜底，时序关键点序列）
+   │    当 gait_kpts ≥ 20 帧，提取 4096-dim gait embedding
+   │    与 gait 图库（face_samples sample_type='gait'）match，sim ≥ 0.55 计票
+   │    ├─ 有票 → person_id=胜者; identity_source="gait"; is_stranger=0
    │    └─ 无票 → person_id=None; is_stranger=1（"人员#tid"）
    ├─ person_db.insert_access_record(person_id, ...) → 实时事件
    └─ 高分自举（见 5.4）
 ```
 
-**Pose 骨骼签名（v4.7）**：从 COCO 17 关键点提取 5 维尺度不变体型比例（肩宽/躯干、胯宽/躯干、腿长/躯干、臂长/躯干、全身跨度/躯干），L2 归一化后余弦匹配，图库存 `face_samples(sample_type='pose')`。弱特征，只做第三级身份票和低权重融合分量；Pose 确认的事件不反哺图库。
+**Pose 骨骼签名（v4.7/v4.16）**：从 COCO 17 关键点提取 5 维尺度不变体型比例，L2 归一化后余弦匹配。v4.16 起 **Pose 不再参与 person_id 判定**，仅作为融合分的一个低权重分量（当前权重已归零），也不反哺图库；其采集逻辑继续为步态关键点缓存服务。
 
-**方向相关融合权重（v4.6/v4.7）**：出门时人脸不可见概率高，ReID/Pose 权重上调——
-`enter: door×0.55 + face×0.28 + reid×0.14 + pose×0.03`；`exit: door×0.55 + face×0.12 + reid×0.25 + pose×0.08`。
+**方向相关融合权重（v4.16）**：出门时人脸不可见概率高，ReID/Gait 权重上调，Pose 权重归零——
+- `enter: door×0.55 + face×0.28 + reid×0.14 + gait×0.05 + pose×0.0`
+- `exit:  door×0.55 + face×0.12 + reid×0.25 + gait×0.08 + pose×0.0`
+
 实测同一人当日 ReID 得分 0.87-0.89（高于人脸 0.58-0.77），因为 ReID 样本来自当天同衣着。
 
 **门禁验证事件：仅记录 + 即时正脸采样（v4.5 起降级）**
@@ -288,11 +509,12 @@ correlator.on_verification(v)
 
 ### 5.4 样本自举闭环（v4.5 实时版 → v4.9 防污染护栏）
 
-三路自动来源，全部由**高分人脸匹配提供身份标签**，不依赖门禁验证窗口：
+四路自动来源，全部由**已确认身份提供标签**，不依赖门禁验证窗口：
 
 ```text
-① auto_cross  跨越事件身份确认（人脸 sim≥0.55 或 ReID sim≥0.65）
+① auto_cross  跨越事件身份确认（face/reid/gait）
    → 人脸（仅人脸确认时）+ 轨迹 ReID（≤5条）+ Pose 签名（≤3条）立即入库
+   → 步态样本：仅在 direction="enter" 且 identity_source="face" 时自举
 
 ② door_cam    DoorCapture 每 5s 抓拍，人脸 match ≥ 0.55
    → 门禁机正脸入库；同框按人脸框外扩估算人体区域
@@ -300,21 +522,27 @@ correlator.on_verification(v)
 
 ③ door_verify 验证事件到达即触发门禁机 2s 正脸采样（质量最高）
 
+④ gait_exit_candidate  出门步态候选人工关联
+   → 每次出门若 gait_kpts ≥ 20 帧，保存人体截图 + gait embedding 到 data/gait_crops/
+   → 前端「步态关联」页（/gait-link）选择已知人员绑定
+   → 绑定后写入 face_samples(sample_type='gait')
+
 统一入口 person_db.store_sample_dedup()：
   去重阈值 0.65（与主特征及已有样本比对）
-  自动来源配额：face ≤10 条/人，reid/pose ≤20 条/人（按 det_score 淘汰）
-  防污染护栏：ReID 样本若 match 到他人则丢弃；Pose 确认的事件不反哺
+  自动来源配额：face ≤10 / reid ≤20 / gait ≤15 条/人（按 det_score 淘汰）
+  防污染护栏：所有 auto_cross 样本入库前检查 known_persons.face_embedding，
+              无主脸特征人员的人脸/ReID/Pose/Gait 均不写入；
+              ReID 样本若 match 到他人则丢弃。
 → face 样本入库后 invalidate_gallery()，下次 match 立即生效
 ```
 
 **双阈值设计**：0.42 用于显示身份（match），0.55 才允许写入图库（harvest），防止误识别样本滚雪球污染图库。
 
-**v4.9 新增防污染护栏（自举拦截）**：
-- `_harvest_track_samples()` 入库前强制检查 `known_persons.face_embedding`
-- **无主脸特征人员**：拦截所有 `auto_cross` 样本（人脸/ReID/Pose 均不写入）
-- **有主人脸人员**：正常自举人脸+ReID+Pose
+**v4.9/v4.16 防污染护栏（自举拦截）**：
+- `_harvest_track_samples()` / `_harvest_gait_sample()` 入库前强制检查 `known_persons.face_embedding`
+- **无主脸特征人员**：拦截所有 `auto_cross` 样本（人脸/ReID/Pose/Gait 均不写入）
+- **有主人脸人员**：正常自举人脸+ReID+Pose；步态仅在「正面进入且人脸已识别」时自举
 - 设计意图：主人脸是人工确认的身份锚点，无锚点时不允许自动扩展，避免错误标注持续污染图库
-- 已清理历史污染样本：删除无主脸人员的 ReID 20 条、Pose 5 条、无主人脸多样本 26 条
 
 ### 5.5 person_id 全流程图
 
@@ -324,7 +552,8 @@ correlator.on_verification(v)
         ┌─────────────────────┼──────────────────────┐
         ▼                     ▼                      ▼
   face_embedding         department=工号         face_samples
-        │                     │                (auto_cross/door_cam/door_verify)
+        │                     │    (face/reid/pose/gait from auto_cross/door_cam/
+        │                     │     door_verify / gait-link 人工关联)
         │                     │                      │
    跨越多帧投票          门禁验证按工号查人      匹配图库(入库即刷新)
         │                     │                      │
@@ -369,7 +598,7 @@ AUTO_OPEN_CONFIG = {
 |---|---|---|
 | `known_persons` | `id`(=person_id)、`name`、`department`(存设备工号)、`face_embedding`、`face_photo_path` | 已知人员 |
 | `access_records` | `person_id`(可空)、`direction`、`is_stranger`、`confidence` | 跨越进出记录 |
-| `face_samples` | `person_id`、`embedding`、`sample_type`(face/reid)、`source`、`det_score` | 多样本图库 |
+| `face_samples` | `person_id`、`embedding`、`sample_type`(face/reid/pose/gait)、`source`、`det_score` | 多样本图库 |
 | `door_verifications` | `employee_no`、`person_id`、`cross_record_id`、`status` | 验证↔跨越绑定结果 |
 | `stranger_records` | - | 陌生人历史（当前未启用写入） |
 | `daily_personnel` | `date`、`total_enter/exit`、`peak_inside`、`current_inside` | 每日人员统计 |
@@ -389,6 +618,7 @@ AUTO_OPEN_CONFIG = {
 | 人员 | GET/POST `/api/personnel/known`、PUT/DELETE `/api/personnel/known/<person_id>` | 人员 CRUD |
 | 人员 | GET `/api/personnel/inside|records|stats|daily-stats|tracked|events`、`/api/personnel/person/<person_id>/stats` | 进出与统计 |
 | 人脸 | GET `/api/faces`、POST `/api/faces/register|capture/<person_id>|re-extract`、DELETE `/api/faces/<person_id>`、GET `/api/faces/photo/<person_id>` | 人脸管理 |
+| 步态 | GET `/api/gait/candidates`、GET `/api/gait/candidates/<id>/photo`、POST `/api/gait/associate` | 出门步态候选/关联 |
 | 门禁 | GET `/api/door-capture/stream|status|candidates`、POST `/api/door-capture/enroll|pull-persons|sync-to-facedb`、GET `/api/door/verifications`、`/api/door/face-samples/<person_id>` | 取流/注册/绑定调试 |
 | 日志 | GET `/api/logs`、`/api/logs/backend` | 日志 |
 
@@ -422,3 +652,4 @@ python deploy/check_dep.py          # 远程状态检查
 4. **数据目录**：`backend/data/` 含数据库与人脸照片，删除前备份。
 5. **门线调参**：集中在 `PersonTracker.__init__()`，改后用 Debug `door` 面板验证绘制与判定区域一致。
 6. **端口**：以 `app.py` 的 10110 为准；`DEPLOY.md`/`DEPLOY_UBUNTU.md` 中的 5000 为历史版本。
+7. **步态模型依赖**：`backend/models/opengait/utils.py` 与 `einops` 为 SkeletonGait 推理必需；部署时需确认 `skeletongait_grew.pt`（~761MB）已上传。

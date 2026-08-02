@@ -1,0 +1,65 @@
+<div class="gait-page">
+  <div class="page-header">
+    <div class="page-title">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#00ccff" stroke-width="2">
+        <path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/>
+      </svg>
+      <span>步态关联</span>
+      <span class="count-badge">{{ candidates.length }} 帧</span>
+    </div>
+    <button class="tech-btn btn-refresh" (click)="loadCandidates()">↻ 刷新</button>
+  </div>
+
+  <div class="hint" *ngIf="candidates.length === 0">
+    <p>暂无出门步态候选。</p>
+    <p>当人员出门且采集到足够时序关键点时，会自动生成候选，供此处关联。</p>
+  </div>
+
+  <!-- 截图网格 -->
+  <div class="crop-grid" *ngIf="candidates.length > 0">
+    <div
+      class="crop-card tech-card"
+      *ngFor="let c of candidates"
+      [class.selected]="selectedCandidate?.id === c.id"
+      [class.associated]="c.associated"
+      (click)="selectCandidate(c)"
+    >
+      <div class="crop-img-wrap">
+        <img [src]="getCandidateUrl(c)" alt="步态截图" />
+        <span class="crop-badge" *ngIf="c.associated">✓</span>
+      </div>
+      <div class="crop-info">
+        <span class="crop-time">{{ formatTime(c.ts) }}</span>
+        <span class="crop-label">出门</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- 关联弹窗 -->
+  <div class="overlay" *ngIf="selectedCandidate" (click)="selectedCandidate = null"></div>
+  <div class="associate-panel tech-card" *ngIf="selectedCandidate">
+    <div class="panel-header">
+      <span>关联人员</span>
+      <button class="tech-btn btn-close" (click)="selectedCandidate = null">✕</button>
+    </div>
+    <div class="panel-body">
+      <img [src]="getCandidateUrl(selectedCandidate)" alt="选中截图" class="panel-img" />
+      <select class="form-select" [(ngModel)]="selectedPersonId">
+        <option [ngValue]="null" disabled>选择人员…</option>
+        <option *ngFor="let p of persons" [ngValue]="p.id">{{ p.name }}</option>
+      </select>
+      <button
+        class="tech-btn btn-confirm"
+        [disabled]="!selectedPersonId || loading"
+        (click)="associate()"
+      >
+        {{ loading ? '处理中…' : '确认关联步态' }}
+      </button>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div class="toast" *ngIf="toast" [class.ok]="toast.type === 'ok'" [class.err]="toast.type === 'err'">
+    {{ toast.msg }}
+  </div>
+</div>

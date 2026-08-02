@@ -2,8 +2,8 @@ import base64, paramiko
 
 # 读取本地文件，base64 编码后通过 SSH 写入远端
 files = {
-    "/opt/hik_control/deploy/collect_nvr_training_data.py":
-        r"C:\crestron\coding\hik_control\deploy\collect_nvr_training_data.py",
+    "/opt/hik_control/deploy/download_nvr.sh":
+        r"C:\crestron\coding\hik_control\deploy\download_nvr.sh",
 }
 
 c = paramiko.SSHClient()

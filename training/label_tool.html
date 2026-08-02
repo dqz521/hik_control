@@ -1,0 +1,388 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ReID 数据集标注</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{font:14px/1.5 Microsoft YaHei,sans-serif;background:#1a1a2e;color:#e0e0e0;display:flex;height:100vh;overflow:hidden}
+#sidebar{width:260px;background:#16213e;padding:15px;overflow-y:auto;flex-shrink:0}
+#sidebar h2{font-size:16px;color:#0cf;margin-bottom:10px}
+#sidebar .stat{margin:4px 0;font-size:13px;color:#8ab;cursor:pointer}
+#sidebar .stat:hover{color:#0cf}
+#sidebar .stat.active{color:#0f0;font-weight:bold}
+#main{flex:1;display:flex;flex-direction:column;overflow:hidden}
+#toolbar{display:flex;align-items:center;gap:10px;padding:10px 15px;background:#16213e;flex-shrink:0;flex-wrap:wrap}
+#toolbar button{padding:6px 14px;border:1px solid #0cf;border-radius:4px;background:transparent;color:#0cf;cursor:pointer;font-size:13px}
+#toolbar button:hover{background:rgba(0,204,255,.15)}
+#toolbar button.danger{border-color:#f44;color:#f44}
+#toolbar button.danger:hover{background:rgba(255,68,68,.2)}
+#toolbar .sep{color:#444;margin:0 5px}
+#toolbar .count{color:#8ab;font-size:12px}
+#modeBar{display:flex;align-items:center;gap:6px;padding:6px 15px;background:#111833;flex-shrink:0;font-size:12px}
+#modeBar span{color:#8ab}
+#modeBar b{color:#0f0}
+#grid{flex:1;overflow-y:auto;padding:10px;display:grid;grid-template-columns:repeat(auto-fill,minmax(100px,1fr));gap:6px;align-content:start}
+#grid .item{position:relative;border:2px solid transparent;border-radius:4px;overflow:hidden;cursor:pointer;aspect-ratio:1/3;background:#0d1328}
+#grid .item img{width:100%;height:100%;object-fit:cover}
+#grid .item.selected{border-color:#0cf;box-shadow:0 0 8px rgba(0,204,255,.5)}
+#grid .item.assigned{border-color:#0f0;opacity:.4}
+#grid .item .label{position:absolute;bottom:0;left:0;right:0;background:rgba(0,0,0,.7);font-size:9px;padding:1px 3px;text-align:center}
+#grid .item .cb{position:absolute;top:2px;left:2px;width:16px;height:16px;accent-color:#0cf;z-index:2}
+#pager{display:flex;align-items:center;justify-content:center;gap:8px;padding:8px;background:#16213e;flex-shrink:0}
+#pager button{padding:4px 12px;border:1px solid #0cf;border-radius:3px;background:transparent;color:#0cf;cursor:pointer}
+#pager button:disabled{opacity:.3;cursor:default}
+#pager span{color:#8ab;font-size:13px}
+.person-row{display:flex;align-items:center;gap:6px;padding:3px 0;cursor:pointer;border-radius:3px}
+.person-row:hover{background:rgba(0,204,255,.1)}
+.person-row .key{display:inline-block;width:22px;height:22px;line-height:22px;text-align:center;background:#0cf;color:#000;border-radius:3px;font-size:12px;font-weight:bold;flex-shrink:0}
+.person-row .name{font-size:13px}
+.person-row .cnt{font-size:11px;color:#8ab;margin-left:auto}
+#toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#0f0;color:#000;padding:8px 20px;border-radius:4px;font-weight:bold;z-index:999;opacity:0;transition:opacity .3s}
+#toast.show{opacity:1}
+#toast.error{background:#f44}
+#preloadInfo{font-size:11px;color:#555;margin-left:10px}
+</style>
+</head>
+<body>
+
+<div id="sidebar">
+  <h2>人员列表</h2>
+  <div id="personList"></div>
+  <hr style="border-color:#1a3a5c;margin:10px 0">
+  <div id="manualStat"></div>
+</div>
+
+<div id="main">
+  <div id="modeBar">
+    <span>模式:</span>
+    <button onclick="switchMode('manual')" id="btnManual" class="active">📋 待标注</button>
+    <button onclick="switchMode('person')" id="btnPerson">👤 已标注查看</button>
+    <span id="modeInfo" style="margin-left:auto"></span>
+    <span id="preloadInfo"></span>
+  </div>
+  <div id="toolbar">
+    <span class="count" id="pageInfo"></span>
+    <span class="sep">|</span>
+    <button onclick="prevPage()" id="prevBtn">← 上页</button>
+    <button onclick="nextPage()" id="nextBtn">→ 下页</button>
+    <span class="sep">|</span>
+    <span style="font-size:12px;color:#8ab">选中: </span><span id="selName" style="color:#0cf">-</span>
+    <button class="danger" onclick="delSelected()">🗑 删除</button>
+    <span class="sep">|</span>
+    <button id="btnDelChecked" class="danger" onclick="delChecked()" style="display:none">🗑 删除选中(0)</button>
+    <button id="btnCheckAll" onclick="toggleCheckAll()" style="display:none;border-color:#fa0;color:#fa0">☐ 全选</button>
+    <span class="sep">|</span>
+    <button onclick="downloadDataset()">📥 下载训练集</button>
+  </div>
+  <div id="grid"></div>
+  <div id="pager">
+    <button onclick="firstPage()">«</button>
+    <button onclick="prevPage()">‹</button>
+    <span id="pagerText"></span>
+    <button onclick="nextPage()">›</button>
+    <button onclick="lastPage()">»</button>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<script>
+const PAGE_SIZE = 30;
+let page = 1, totalPages = 1;
+let persons = [], selectedFile = null, keyMap = {};
+let mode = 'manual', viewPersonDir = null;
+let allChecked = false;
+
+fetch('/api/persons').then(r=>r.json()).then(data=>{ persons=data; renderPersons(); });
+updateStats();
+
+function renderPersons(){
+  let h = '';
+  persons.forEach((p,i)=>{
+    const k = (i<9) ? (i+1) : '';
+    keyMap[k] = p.id;
+    h += `<div class="person-row" onclick="assignTo(${p.id})" title="标注:按${k||p.id} | 右键查看" oncontextmenu="event.preventDefault();viewPerson(${p.id})">
+      <span class="key">${k||p.id}</span>
+      <span class="name">${p.name}</span></div>`;
+  });
+  document.getElementById('personList').innerHTML = h;
+}
+
+function switchMode(m){
+  mode = m;
+  document.getElementById('btnManual').className = m==='manual'?'active':'';
+  document.getElementById('btnPerson').className = m==='person'?'active':'';
+  allChecked = false;
+  if(m==='manual'){
+    viewPersonDir = null;
+    document.getElementById('modeInfo').innerHTML = '';
+    document.querySelectorAll('#sidebar .stat').forEach(e=>e.classList.remove('active'));
+    showPersonToolbar(false);
+    loadManualPage(page);
+  }
+}
+
+function showPersonToolbar(show){
+  document.getElementById('btnDelChecked').style.display = show?'':'none';
+  document.getElementById('btnCheckAll').style.display = show?'':'none';
+}
+
+function viewPerson(pid){
+  mode = 'person';
+  document.getElementById('btnManual').className = '';
+  document.getElementById('btnPerson').className = 'active';
+  fetch('/api/stats').then(r=>r.json()).then(data=>{
+    let match = Object.keys(data.persons).find(d=>d.startsWith(`person_${pid}-`));
+    if(match){
+      viewPersonDir = match;
+      document.getElementById('modeInfo').innerHTML = `查看: <b>${match}</b>`;
+      document.querySelectorAll('#sidebar .stat').forEach(e=>e.classList.remove('active'));
+      let el = document.querySelector(`.stat[data-dir="${match}"]`);
+      if(el) el.classList.add('active');
+      showPersonToolbar(true);
+      allChecked = false;
+      loadPersonPage(1);
+    }
+  });
+}
+
+async function loadManualPage(p){
+  page = p; selectedFile = null;
+  document.getElementById('selName').textContent = '-';
+  document.getElementById('pageInfo').textContent = '加载中...';
+  try{
+    let resp = await fetch(`/api/images?page=${p}`);
+    let data = await resp.json();
+    totalPages = data.pages;
+    document.getElementById('pageInfo').textContent = `第 ${p}/${data.pages} 页 (共 ${data.total} 张)`;
+    document.getElementById('pagerText').textContent = `${p} / ${data.pages}`;
+    document.getElementById('prevBtn').disabled = p <= 1;
+    document.getElementById('nextBtn').disabled = p >= data.pages;
+    renderGrid(data.images, false);
+    batchLoadImages(data.images, '');  // 后台预加载，不阻塞渲染
+    preloadNext(p, data.pages);
+  }catch(e){
+    document.getElementById('pageInfo').textContent = '加载失败: '+e.message;
+  }
+}
+
+async function loadPersonPage(p){
+  if(!viewPersonDir) return;
+  page = p; selectedFile = null;
+  document.getElementById('selName').textContent = '-';
+  document.getElementById('pageInfo').textContent = '加载中...';
+  try{
+    let resp = await fetch(`/api/person-images?person=${viewPersonDir}&page=${p}`);
+    let data = await resp.json();
+    totalPages = data.pages;
+    document.getElementById('pageInfo').textContent = `第 ${p}/${data.pages} 页 (共 ${data.total} 张)`;
+    document.getElementById('pagerText').textContent = `${p} / ${data.pages}`;
+    document.getElementById('prevBtn').disabled = p <= 1;
+    document.getElementById('nextBtn').disabled = p >= data.pages;
+    renderGrid(data.images, true);
+    batchLoadImages(data.images, viewPersonDir);
+  }catch(e){
+    document.getElementById('pageInfo').textContent = '加载失败: '+e.message;
+  }
+}
+
+let imageCache = {};
+
+async function batchLoadImages(filenames, personDir){
+  // 并行预加载所有图片到浏览器缓存
+  let promises = filenames.map(fn => {
+    return new Promise(resolve => {
+      let img = new Image();
+      img.onload = img.onerror = () => { imageCache[fn] = true; resolve(); };
+      img.src = personDir ? `/image/${fn}` : `/image/${fn}`;
+    });
+  });
+  await Promise.all(promises);
+}
+
+function imgSrc(fn){
+  return `/image/${fn}`;
+}
+
+function renderGrid(images, showCb){
+  let g = document.getElementById('grid');
+  g.innerHTML = '';
+  images.forEach(fn => {
+    let div = document.createElement('div');
+    div.className = 'item';
+    div.title = fn;
+    div.onclick = (e)=>{
+      if(e.target.type==='checkbox') return;
+      selectItem(div, fn);
+    };
+    let inner = `<img src="${imgSrc(fn)}" loading="lazy"><div class="label">${fn.slice(-16)}</div>`;
+    if(showCb && mode==='person'){
+      inner = `<input type="checkbox" class="cb" onchange="updateCheckCount()">` + inner;
+    }
+    div.innerHTML = inner;
+    g.appendChild(div);
+  });
+  updateCheckCount();
+}
+
+function updateCheckCount(){
+  if(mode!=='person') return;
+  let cbs = document.querySelectorAll('#grid .item .cb');
+  let checked = document.querySelectorAll('#grid .item .cb:checked').length;
+  document.getElementById('btnDelChecked').textContent = `🗑 删除选中(${checked})`;
+  document.getElementById('btnDelChecked').style.display = cbs.length>0?'':'none';
+  document.getElementById('btnCheckAll').style.display = cbs.length>0?'':'none';
+  document.getElementById('btnCheckAll').textContent = allChecked?'☑ 取消全选':'☐ 全选';
+}
+
+function toggleCheckAll(){
+  allChecked = !allChecked;
+  document.querySelectorAll('#grid .item .cb').forEach(cb=>cb.checked=allChecked);
+  updateCheckCount();
+}
+
+async function delChecked(){
+  let cbs = document.querySelectorAll('#grid .item .cb:checked');
+  if(!cbs.length){ toast('未选中','error'); return; }
+  if(!confirm(`删除 ${cbs.length} 张图片?`)) return;
+  let deleted = 0;
+  for(let cb of cbs){
+    let fn = cb.parentElement.title;
+    let r = await (await fetch('/api/delete',{
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({filename: fn, person_dir: viewPersonDir})
+    })).json();
+    if(r.ok) deleted++;
+  }
+  toast(`已删除 ${deleted} 张`);
+  updateStats();
+  loadPersonPage(page);
+}
+
+function selectItem(el, fn){
+  document.querySelectorAll('#grid .item.selected').forEach(e=>e.classList.remove('selected'));
+  el.classList.add('selected');
+  selectedFile = fn;
+  document.getElementById('selName').textContent = fn.slice(-20);
+}
+
+function assignTo(pid){
+  if(mode==='person'){ viewPerson(pid); return; }
+  if(!selectedFile){ toast('请先点击选中','error'); return; }
+  let el = document.querySelector('#grid .item.selected');
+  fetch('/api/assign',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({filename:selectedFile, person_id:pid})
+  }).then(r=>r.json()).then(d=>{
+    if(d.ok){
+      el.classList.add('assigned'); el.classList.remove('selected');
+      let pname = persons.find(p=>p.id==pid)?.name||'';
+      toast(`→ ${pname}`);
+      updateStats();
+      selectedFile = null;
+      document.getElementById('selName').textContent = '-';
+      if(d.next){
+        let items = document.querySelectorAll('#grid .item');
+        for(let it of items){
+          if(it.title === d.next){ it.click(); break; }
+        }
+      }else{
+        let r = document.querySelector('#grid .item:not(.assigned)');
+        if(r) r.click(); else if(page<totalPages) loadManualPage(page+1);
+      }
+    }
+  });
+}
+
+function delSelected(){
+  if(!selectedFile) return;
+  if(!confirm(`删除 ${selectedFile.slice(-20)}?`)) return;
+  let body = {filename: selectedFile};
+  if(viewPersonDir) body.person_dir = viewPersonDir;
+  fetch('/api/delete',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify(body)}).then(r=>r.json()).then(d=>{
+    if(d.ok){
+      document.querySelector('#grid .item.selected')?.remove();
+      selectedFile = null;
+      document.getElementById('selName').textContent = '-';
+      toast('已删除'); updateStats();
+      if(viewPersonDir) loadPersonPage(page);
+    }
+  });
+}
+
+function updateStats(){
+  fetch('/api/stats').then(r=>r.json()).then(data=>{
+    let h = `<div class="stat" onclick="switchMode('manual')" style="font-weight:bold;color:#0f0">📋 待标注: <b>${data.manual}</b></div>`;
+    Object.entries(data.persons).sort((a,b)=>b[1]-a[1]).slice(0,25).forEach(([k,v])=>{
+      h += `<div class="stat" data-dir="${k}" onclick="viewPersonDir('${k}')">👤 ${k}: ${v}</div>`;
+    });
+    document.getElementById('manualStat').innerHTML = h;
+  });
+}
+
+function viewPersonDir(dir){
+  mode = 'person'; viewPersonDir = dir;
+  document.getElementById('btnManual').className = '';
+  document.getElementById('btnPerson').className = 'active';
+  document.getElementById('modeInfo').innerHTML = `查看: <b>${dir}</b>`;
+  document.querySelectorAll('#sidebar .stat').forEach(e=>e.classList.remove('active'));
+  let el = document.querySelector(`.stat[data-dir="${dir}"]`);
+  if(el) el.classList.add('active');
+  showPersonToolbar(true); allChecked = false;
+  loadPersonPage(1);
+}
+
+async function preloadNext(current, total){
+  let pages = [];
+  for(let pg=current+1; pg<=Math.min(current+5, total); pg++) pages.push(pg);
+  if(!pages.length){ document.getElementById('preloadInfo').textContent=''; return; }
+  document.getElementById('preloadInfo').textContent = '预加载中...';
+  for(let pg of pages){
+    let data = await (await fetch(`/api/images?page=${pg}`)).json();
+    if(data.images) await batchLoadImages(data.images, '');
+  }
+  document.getElementById('preloadInfo').textContent = `✓ 已缓存 ${pages.length} 页`;
+}
+
+function prevPage(){
+  if(page>1){
+    if(mode==='person') loadPersonPage(page-1); else loadManualPage(page-1);
+  }
+}
+function nextPage(){
+  if(page<totalPages){
+    if(mode==='person') loadPersonPage(page+1); else loadManualPage(page+1);
+  }
+}
+function firstPage(){ if(mode==='person') loadPersonPage(1); else loadManualPage(1); }
+function lastPage(){ if(mode==='person') loadPersonPage(totalPages); else loadManualPage(totalPages); }
+function downloadDataset(){ window.open('/api/download'); }
+
+document.addEventListener('keydown',e=>{
+  if(e.target.tagName==='INPUT') return;
+  let k = e.key;
+  if(k>='1' && k<='9' && keyMap[k]){ e.preventDefault();
+    if(mode==='manual') assignTo(keyMap[k]); else viewPerson(keyMap[k]);
+  }else if(k==='Delete'){ e.preventDefault(); delSelected();
+  }else if(k==='ArrowLeft'){ e.preventDefault(); prevPage();
+  }else if(k==='ArrowRight'){ e.preventDefault(); nextPage();
+  }else if(k==='s' && mode==='manual'){ e.preventDefault();
+    selectedFile=null;
+    document.querySelectorAll('#grid .item.selected').forEach(e=>e.classList.remove('selected'));
+    document.getElementById('selName').textContent='-';
+    let n=document.querySelector('#grid .item:not(.assigned)'); if(n)n.click();
+  }else if(k==='Escape'){ e.preventDefault(); switchMode('manual'); }
+});
+
+function toast(msg, type=''){
+  let t=document.getElementById('toast');
+  t.textContent=msg; t.className='show '+type;
+  clearTimeout(t._tid); t._tid=setTimeout(()=>t.className='',1500);
+}
+
+loadManualPage(1);
+</script>
+</body>
+</html>
