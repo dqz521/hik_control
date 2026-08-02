@@ -110,7 +110,10 @@ class PersonTracker:
         self.reid_id_threshold_exit = 0.55  # 出门时人脸不可见，降低 ReID 阈值
 
         # Gait 步态：时序关键点序列，作为人脸/ReID 后的第三级身份票
-        self.gait_id_threshold = 0.55   # 余弦相似度判定阈值
+        # v4.21 实测（官方预处理修复后）：同人 0.89-0.99 / 跨人 0.93-0.95，
+        # 高位俯视角度下步态区分度弱，0.55 会大量误投，上调至近静音水平，
+        # 仅保留极强匹配；待自有数据微调后再放开
+        self.gait_id_threshold = 0.97   # 余弦相似度判定阈值
         self.gait_min_frames = 20       # 最少有效帧数
         self.gait_max_frames = 150      # 轨迹缓存最大帧数（全帧采集≈6s，v4.20 由 60 上调）
 

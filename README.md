@@ -84,6 +84,7 @@ correlator      = VerificationCorrelator(door_capture=door_capture, face_recogni
 
 | 版本 | 日期 | 关键变更 |
 |---|---|---|
+| v4.21 | 08-02 | 步态预处理重写为 OpenGait 官方 skeleton map 管线（KNN 补齐/髋部居中/身高缩放/sigma=8 骨+关节双通道/对齐裁剪），修复特征坍缩（修复前纯噪声余弦 0.8）；实测高位俯视下区分度仍弱（同人 0.89-0.99 vs 跨人 0.93-0.95），gait 身份阈值 0.55→0.97 防误投 |
 | v4.20 | 08-02 | 步态关键点全帧采集（生产 pose_sample_interval 10→1、gait_max_frames 60→150；监督页 pose 每帧采集）——SkeletonGait 官方 all_ordered 全帧率序列，抽稀会破坏时序 |
 | v4.19 | 08-02 | 新增「监督训练」页：NVR 回放直读 + 三模态分数大字标注 + 人脸/ReID/步态样本关联入库；运行日志抑制 Werkzeug GET 请求行 |
 | v4.18 | 08-02 | ReID 图库治理：reid 去重阈值独立下调（0.65→0.58，拦同衣近重复帧，20 槽位覆盖更多穿着）；reid 自举存真实质量分（此前恒 0，配额淘汰退化为纯按新旧） |
@@ -300,6 +301,7 @@ cd /opt/hik_control/backend
 8. **"开集 FAR"指标被高估**：manual_body 干扰集是未标注的**本楼人员**（含 29 个已知人员的未标注照片），算出的 FAR 把"正确认出已知人"也计为误识。选型以同事件 rank-1 + 余弦分层为主，开集 FAR 仅作参考。
 9. **NVR RTSP 回放下载慢于实时 + ffmpeg 被杀缺 moov**：5 分钟片段实际要 6~12 分钟；`subprocess timeout` 硬杀 ffmpeg 会留下无 moov 的废文件。用 `timeout -s INT <秒> ffmpeg ...`——SIGINT 让 ffmpeg 写完 moov 再退出。
 10. **跨季换装下 person 级 ReID 目标部分不可学**：同一人 3 月羽绒服 vs 6 月 T 恤，外观信号被穿着主导。评估要拆"同事件（同衣）/跨事件（跨衣）"分别看——生产用的是同日进出匹配，同衣指标才是选型依据；跨天身份交给 人脸+步态+门禁事件 链路。
+11. **模型输入预处理必须与官方完全一致（ReID 之后步态再犯一次）**：SkeletonGait 手写的"关键点→热力图"与官方 `datasets/pretreatment_heatmap.py` 有三处致命差异（双通道同内容 vs 骨/关节两通道、全帧坐标 vs 髋部居中+身高缩放、sigma 1.5 vs 8.0），导致步态特征完全坍缩（纯噪声余弦 0.8、不同步频 0.994）。排查手段：合成对照序列 + 真实序列分段自比对。**任何第三方模型接入，先把官方预处理管线逐行对齐，再谈效果。**
 
 ---
 

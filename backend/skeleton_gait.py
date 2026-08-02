@@ -11,6 +11,7 @@
 import os
 import sys
 
+import cv2
 import numpy as np
 
 # 将本地 opengait 模型代码加入路径
@@ -19,6 +20,14 @@ _OPENTGAIT_DIR = os.path.join(
 )
 if _OPENTGAIT_DIR not in sys.path:
     sys.path.insert(0, _OPENTGAIT_DIR)
+
+# ── 官方 skeleton map 参数（configs/skeletongait/pretreatment_heatmap.yaml）──
+_IMG_H = 128            # 渲染画布
+_SIGMA = 8.0            # 高斯核
+_FINAL_IMG = 64         # 对齐裁剪后尺寸（推理再左右各裁 10 → 64×44）
+_COCO_SKELETONS = ((0, 1), (0, 2), (1, 3), (2, 4), (0, 5), (5, 7),
+                   (7, 9), (0, 6), (6, 8), (8, 10), (5, 11), (11, 13),
+                   (13, 15), (6, 12), (12, 14), (14, 16), (11, 12))
 
 
 class SkeletonGaitRecognizer:
@@ -102,8 +111,9 @@ class SkeletonGaitRecognizer:
             if T < 10:
                 return None  # 帧数太少
 
-            # 关键点 → 2 通道热力图: shape (T, 2, 64, 44)
+            # 关键点 → 官方 skeleton maps: (2, T, 64, 64) → 左右各裁10 → (2, T, 64, 44)
             heatmaps = self._keypoints_to_heatmaps(keypoints_sequence)
+            heatmaps = heatmaps[..., 10:-10]
             # 转为模型输入: [1, 2, T, 64, 44]
             tensor = torch.from_numpy(heatmaps).float().unsqueeze(0)
             # 调整维度: [1, 2, T, 64, 44] → [1, T, 2, 64, 44]
@@ -124,37 +134,137 @@ class SkeletonGaitRecognizer:
             print(f"[Gait] embedding 异常: {e}")
             return None
 
-    def _keypoints_to_heatmaps(self, kpts_seq, size=(64, 44)):
-        """将 COCO 17 关键点序列转为 2 通道热力图序列。
+    def _keypoints_to_heatmaps(self, kpts_seq):
+        """COCO17 关键点序列 → 官方 SkeletonGait skeleton maps（v4.21 重写）。
 
-        OpenGait 的 skeleton 输入格式：每帧 2 通道 (x, y) 的
-        heatmap，尺寸默认 64×44。
+        严格复刻 OpenGait datasets/pretreatment_heatmap.py 管线：
+          1) PadKeypoints：低置信关节置 0 → KNN 时序补齐
+          2) CenterAndScaleNormalizer：髋部居中 + 身高缩放到 128/1.5，置 128 画布中心
+          3) GeneratePoseTarget：sigma=8.0，ch0=17 条肢体连线高斯图，ch1=17 个关节点高斯图
+          4) HeatmapAlignment：逐帧非零纵向范围中心裁剪 → resize 64×64
+        返回 (2, T, 64, 64) float [0,1]；推理时再左右各裁 10px → 64×44。
         """
-        T = len(kpts_seq)
-        H, W = size
-        heatmaps = np.zeros((2, T, H, W), dtype=np.float32)
-
+        seq = self._pad_keypoints(np.asarray(kpts_seq, dtype=np.float32))
+        seq = self._center_scale_norm(seq)
+        T = len(seq)
+        bone = np.zeros((T, _FINAL_IMG, _FINAL_IMG), dtype=np.float32)
+        joint = np.zeros((T, _FINAL_IMG, _FINAL_IMG), dtype=np.float32)
         for t in range(T):
-            kpts = kpts_seq[t]  # (17, 3)
-            for kp in kpts:
-                x, y, conf = kp
-                if conf < 0.3:
-                    continue
-                # 归一化坐标 → 热力图位置
-                px = int(x * W)
-                py = int(y * H)
-                px = max(0, min(W - 1, px))
-                py = max(0, min(H - 1, py))
-                # 高斯核
-                sigma = 1.5
-                for dx in range(-2, 3):
-                    for dy in range(-2, 3):
-                        nx, ny = px + dx, py + dy
-                        if 0 <= nx < W and 0 <= ny < H:
-                            g = np.exp(-(dx**2 + dy**2) / (2 * sigma**2))
-                            heatmaps[0, t, ny, nx] = max(
-                                heatmaps[0, t, ny, nx], g)  # x 通道
-                            heatmaps[1, t, ny, nx] = max(
-                                heatmaps[1, t, ny, nx], g)  # y 通道
+            kps = seq[t, :, :2]
+            scr = seq[t, :, 2]
+            bone[t] = self._align_crop(
+                self._gen_heatmap(kps, scr, with_limb=True))
+            joint[t] = self._align_crop(
+                self._gen_heatmap(kps, scr, with_limb=False))
+        return np.stack([bone, joint], axis=0)
 
-        return heatmaps  # (2, T, H, W)
+    # ── 官方管线各步骤（datasets/pretreatment_heatmap.py 移植）──
+
+    def _pad_keypoints(self, seq):
+        """低置信关节置 0 后 KNN 时序补齐（官方 PadKeypoints, knn n=4）。
+
+        keep_empty_features=True 防止全缺失关节列被丢弃；仍缺失的
+        用该帧髋部位置兜底（中性点）。
+        """
+        T, V, C = seq.shape
+        seq = seq.copy()
+        seq[seq[..., 2] < 0.3, :2] = 0.0
+        flat = seq[..., :2].reshape(T, V * 2)
+        try:
+            from sklearn.impute import KNNImputer
+            flat = KNNImputer(missing_values=0.0, n_neighbors=4,
+                              weights="distance",
+                              keep_empty_features=True).fit_transform(flat)
+        except Exception:
+            pass
+        flat = np.nan_to_num(flat, nan=0.0)
+        seq[..., :2] = flat.reshape(T, V, 2)
+        # 仍全缺失的关节：用该帧髋部位置兜底
+        hip = (seq[:, 11, :2] + seq[:, 12, :2]) / 2.0
+        still = (seq[..., :2] == 0.0).all(axis=0)     # (V, 2) 全 0 的关节
+        for j in range(V):
+            if still[j].all():
+                seq[:, j, :2] = hip
+        return seq
+
+    def _center_scale_norm(self, seq):
+        """髋部(kp11/12 均值)居中 + 按身高缩放到 128//1.5 + 画布居中。"""
+        out = seq.copy()
+        hip = (out[:, 11, :2] + out[:, 12, :2]) / 2.0
+        out[..., :2] -= hip[:, np.newaxis, :]
+        y_span = np.maximum(out[..., 1].max(-1) - out[..., 1].min(-1), 1e-3)
+        out[..., :2] *= ((_IMG_H // 1.5) / y_span)[:, np.newaxis, np.newaxis]
+        out[..., :2] += _IMG_H // 2
+        return out
+
+    def _gen_heatmap(self, kps, scores, with_limb):
+        """单帧多通道高斯图，取通道间 max 合并（官方 GeneratePoseTarget+HeatmapToImage）。"""
+        layers = len(_COCO_SKELETONS) if with_limb else len(kps)
+        ret = np.zeros((layers, _IMG_H, _IMG_H), dtype=np.float32)
+        if with_limb:
+            for i, (a, b) in enumerate(_COCO_SKELETONS):
+                self._gauss_limb(ret[i], kps[a], kps[b],
+                                 min(scores[a], scores[b]))
+        else:
+            for i in range(len(kps)):
+                self._gauss_point(ret[i], kps[i][0], kps[i][1], scores[i])
+        return ret.max(axis=0)
+
+    def _gauss_point(self, arr, mu_x, mu_y, max_value):
+        if max_value < 1e-3:
+            return
+        s = _SIGMA
+        st_x, ed_x = max(int(mu_x - 3 * s), 0), min(int(mu_x + 3 * s) + 1, _IMG_H)
+        st_y, ed_y = max(int(mu_y - 3 * s), 0), min(int(mu_y + 3 * s) + 1, _IMG_H)
+        x = np.arange(st_x, ed_x, dtype=np.float32)
+        y = np.arange(st_y, ed_y, dtype=np.float32)[:, None]
+        if not len(x) or not len(y):
+            return
+        patch = np.exp(-((x - mu_x) ** 2 + (y - mu_y) ** 2) / 2 / s ** 2) * max_value
+        arr[st_y:ed_y, st_x:ed_x] = np.maximum(arr[st_y:ed_y, st_x:ed_x], patch)
+
+    def _gauss_limb(self, arr, start, end, value):
+        if value < 1e-3:
+            return
+        s = _SIGMA
+        min_x = max(int(min(start[0], end[0]) - 3 * s), 0)
+        max_x = min(int(max(start[0], end[0]) + 3 * s) + 1, _IMG_H)
+        min_y = max(int(min(start[1], end[1]) - 3 * s), 0)
+        max_y = min(int(max(start[1], end[1]) + 3 * s) + 1, _IMG_H)
+        x = np.arange(min_x, max_x, dtype=np.float32)
+        y = np.arange(min_y, max_y, dtype=np.float32)[:, None]
+        if not len(x) or not len(y):
+            return
+        d2_start = (x - start[0]) ** 2 + (y - start[1]) ** 2
+        d2_end = (x - end[0]) ** 2 + (y - end[1]) ** 2
+        d2_ab = (start[0] - end[0]) ** 2 + (start[1] - end[1]) ** 2
+        if d2_ab < 1:
+            self._gauss_point(arr, start[0], start[1], value)
+            return
+        coeff = (d2_start - d2_end + d2_ab) / 2.0 / d2_ab
+        a_dom = coeff <= 0
+        b_dom = coeff >= 1
+        seg_dom = 1 - a_dom - b_dom
+        position = np.stack(np.broadcast_arrays(x, y), axis=-1)
+        projection = start + coeff[..., None] * (end - start)
+        d2_line = ((position - projection) ** 2).sum(-1)
+        d2_seg = a_dom * d2_start + b_dom * d2_end + seg_dom * d2_line
+        patch = np.exp(-d2_seg / 2.0 / s ** 2) * value
+        arr[min_y:max_y, min_x:max_x] = np.maximum(
+            arr[min_y:max_y, min_x:max_x], patch)
+
+    def _align_crop(self, img):
+        """官方 HeatmapAlignment：非零纵向范围 → 水平中心方块 → resize 64。"""
+        y_sum = img.sum(axis=1)
+        nz = y_sum != 0
+        if not nz.any():
+            return np.zeros((_FINAL_IMG, _FINAL_IMG), dtype=np.float32)
+        y_top = int(nz.argmax())
+        y_btm = int(nz.cumsum().argmax())
+        hgt = y_btm - y_top + 1
+        cx = _IMG_H // 2
+        crop = img[y_top:y_btm + 1, cx - hgt // 2: cx + hgt // 2 + 1]
+        if crop.size == 0:
+            return np.zeros((_FINAL_IMG, _FINAL_IMG), dtype=np.float32)
+        return cv2.resize(crop, (_FINAL_IMG, _FINAL_IMG),
+                          interpolation=cv2.INTER_AREA)
