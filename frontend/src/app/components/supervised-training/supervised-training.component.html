@@ -28,7 +28,13 @@
         <select class="form-select win-select" [(ngModel)]="customWindow">
           <option value="morning">早 08:50-09:10</option>
           <option value="evening">晚 17:28-17:33</option>
+          <option value="custom">自定义…</option>
         </select>
+        <ng-container *ngIf="customWindow === 'custom'">
+          <input type="time" class="form-select time-input" [(ngModel)]="customStartTime" />
+          <span class="tilde">~</span>
+          <input type="time" class="form-select time-input" [(ngModel)]="customEndTime" />
+        </ng-container>
         <button class="tech-btn btn-start" [disabled]="!customDate || status?.state === 'running'"
                 (click)="start(customDate, customWindow)">▶ 开始</button>
         <button class="tech-btn btn-stop" [disabled]="status?.state !== 'running'"

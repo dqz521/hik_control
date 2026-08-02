@@ -64,9 +64,13 @@
   align-items: center;
 }
 
-.date-input, .win-select {
+.date-input, .win-select, .time-input {
   font-size: 12px;
   padding: 6px 8px;
+}
+
+.tilde {
+  color: var(--text-secondary);
 }
 
 .btn-start {

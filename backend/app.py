@@ -1485,12 +1485,19 @@ def get_face_photo(person_id):
 
 @app.route("/api/supervised/start", methods=["POST"])
 def supervised_start():
-    """启动监督训练会话。JSON: {"date":"2026-07-31","window":"morning|evening"}"""
+    """启动监督训练会话。
+
+    JSON: {"date":"2026-07-31","window":"morning|evening|custom",
+           "start_time":"10:00","end_time":"10:20"}  # custom 时必传
+    """
     try:
         data = request.get_json() or {}
         date_str = data.get("date", "")
         window = data.get("window", "")
-        ok, msg = supervised.start(date_str, window)
+        ok, msg = supervised.start(
+            date_str, window,
+            start_time=data.get("start_time"),
+            end_time=data.get("end_time"))
         return jsonify({"code": 0 if ok else 1, "message": msg})
     except Exception as e:
         import traceback

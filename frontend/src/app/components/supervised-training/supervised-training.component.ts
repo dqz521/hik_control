@@ -40,6 +40,8 @@ export class SupervisedTrainingComponent implements OnInit, OnDestroy {
   quickOptions: QuickOption[] = [];
   customDate = '';
   customWindow = 'evening';
+  customStartTime = '10:00';
+  customEndTime = '10:20';
   selectedPerson: { [key: string]: number | null } = {};
   toast: { msg: string; type: 'ok' | 'err' } | null = null;
   streamTick = 0;
@@ -106,7 +108,12 @@ export class SupervisedTrainingComponent implements OnInit, OnDestroy {
   }
 
   start(date: string, window: string): void {
-    this.http.post<{ code: number; message: string }>('/api/supervised/start', { date, window })
+    const body: any = { date, window };
+    if (window === 'custom') {
+      body.start_time = this.customStartTime;
+      body.end_time = this.customEndTime;
+    }
+    this.http.post<{ code: number; message: string }>('/api/supervised/start', body)
       .subscribe({
         next: res => {
           if (res.code === 0) {

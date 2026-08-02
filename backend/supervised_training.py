@@ -155,27 +155,61 @@ class SupervisedTraining:
 
     # ── 会话控制 ─────────────────────────────────────────────
 
-    def start(self, date_str, window):
+    @staticmethod
+    def _parse_hms(s):
+        """'HH:MM' 或 'HH:MM:SS' → 当日秒数，非法返回 None。"""
+        if not s:
+            return None
+        parts = str(s).split(":")
+        try:
+            if len(parts) == 2:
+                h, m, sec = int(parts[0]), int(parts[1]), 0
+            elif len(parts) == 3:
+                h, m, sec = int(parts[0]), int(parts[1]), int(parts[2])
+            else:
+                return None
+            if not (0 <= h < 24 and 0 <= m < 60 and 0 <= sec < 60):
+                return None
+            return h * 3600 + m * 60 + sec
+        except ValueError:
+            return None
+
+    def start(self, date_str, window, start_time=None, end_time=None):
         with self._lock:
             if self.state == "running":
                 return False, "已有会话在运行"
-            if window not in WINDOWS:
-                return False, f"未知时段: {window}"
             try:
                 datetime.strptime(date_str, "%Y-%m-%d")
             except ValueError:
                 return False, f"日期格式错误: {date_str}"
-            t0, t1 = WINDOWS[window]
-            self._t0_seconds = (int(t0[:2]) * 3600 + int(t0[3:5]) * 60
-                                + int(t0[6:8]))
+
+            if window == "custom":
+                t0s = self._parse_hms(start_time)
+                t1s = self._parse_hms(end_time)
+                if t0s is None or t1s is None:
+                    return False, "时间格式错误，需 HH:MM 或 HH:MM:SS"
+                if t1s <= t0s:
+                    return False, "结束时间必须晚于开始时间"
+                if t1s - t0s > 2400:
+                    return False, "自定义时段最长 40 分钟"
+            elif window in WINDOWS:
+                t0, t1 = WINDOWS[window]
+                t0s = self._parse_hms(t0)
+                t1s = self._parse_hms(t1)
+            else:
+                return False, f"未知时段: {window}"
+
+            self._t0_seconds = t0s
+            fmt = lambda s: f"{s//3600:02d}{s%3600//60:02d}{s%60:02d}"
             d = date_str.replace("-", "")
             url = (f"rtsp://{NVR_USER}:{NVR_PASS}@{NVR_IP}:554"
                    f"/Streaming/tracks/{NVR_TRACK}"
-                   f"?starttime={d}T{t0.replace(':', '')}Z"
-                   f"&endtime={d}T{t1.replace(':', '')}Z")
+                   f"?starttime={d}T{fmt(t0s)}Z"
+                   f"&endtime={d}T{fmt(t1s)}Z")
             self.state = "running"
             self.error = ""
-            self.source_desc = f"{date_str} {t0[:5]}-{t1[:5]}"
+            hm = lambda s: f"{s//3600:02d}:{s%3600//60:02d}"
+            self.source_desc = f"{date_str} {hm(t0s)}-{hm(t1s)}"
             self.frame_idx = 0
             self.started_at = time.time()
             self._tracks = {}
