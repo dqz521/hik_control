@@ -142,6 +142,10 @@ export class SupervisedTrainingComponent implements OnInit, OnDestroy {
     return `/api/supervised/samples/${s.id}/photo/${kind}`;
   }
 
+  trackBySampleId(index: number, s: SampleCard): string {
+    return s.id;
+  }
+
   personName(personId: number): string {
     const p = this.persons.find(x => x.id === personId);
     return p ? p.name : `#${personId}`;
