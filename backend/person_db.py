@@ -536,7 +536,7 @@ def store_sample_dedup(person_id, embedding, det_score=0.0, source="",
 
     与人员主特征及已有同类样本余弦相似度 >= 去重阈值 视为重复
     （face/pose/gait 用 SAMPLE_DEDUP_SIM，reid 用 SAMPLE_DEDUP_SIM_REID）。
-    自动来源（auto_cross/door_cam）默认使用较小配额，手工注册不限。
+    自动来源（auto_cross*/door_cam）默认使用较小配额，手工注册不限。
     返回 True=已入库，False=重复丢弃。
     """
     emb = np.asarray(embedding, dtype=np.float32)
@@ -546,7 +546,8 @@ def store_sample_dedup(person_id, embedding, det_score=0.0, source="",
     dedup_sim = SAMPLE_DEDUP_SIM_REID if sample_type == "reid" else SAMPLE_DEDUP_SIM
 
     if max_keep is None:
-        if source in ("auto_cross", "door_cam", "door_bind", "door_verify"):
+        # auto_cross 带方向后缀（auto_cross_enter/exit，v4.27）也算自动来源
+        if source.startswith(("auto_cross", "door_cam", "door_bind", "door_verify")):
             if sample_type == "face":
                 max_keep = MAX_AUTO_FACE_SAMPLES
             elif sample_type == "reid":

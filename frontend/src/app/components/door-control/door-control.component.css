@@ -984,3 +984,23 @@
 .recog-score .score-num.total { color: var(--text-accent); font-size: 12px; font-weight: 700; }
 .recog-score .score-fill.total { box-shadow: 0 0 6px rgba(0, 200, 255, .5); }
 .recog-empty-tip { padding: 22px 14px; text-align: center; color: var(--text-secondary); font-size: 12px; }
+
+/* v4.25: recognition list scrollable, default shows ~3 cards */
+.recog-list { max-height: 300px; overflow-y: auto; scrollbar-width: thin; scrollbar-color: rgba(0,200,255,.35) transparent; }
+.recog-list::-webkit-scrollbar { width: 6px; }
+.recog-list::-webkit-scrollbar-thumb { background: rgba(0,200,255,.35); border-radius: 3px; }
+
+/* v4.25: camera panel sticky while page scrolls */
+.panel-left { position: sticky; top: 10px; align-self: start; z-index: 60; max-height: calc(100vh - 20px); }
+
+/* v4.25.1: sticky video must fit viewport height (was cut off at bottom) */
+.panel-left .camera-panel { max-height: calc(100vh - 20px); }
+.panel-left .camera-viewport { flex: 0 1 auto; min-height: 0; }
+.panel-left .camera-feed { height: auto; max-height: calc(100vh - 120px); }
+
+/* v4.25.2: dashboard must grow with right column, otherwise sticky video
+   is trapped in a 100vh-tall grid and scrolls away after one viewport */
+.dashboard { height: auto; min-height: 100%; }
+/* v4.25.3: must also clear max-height, otherwise grid still capped to viewport
+   and sticky video scrolls away after one screen */
+.dashboard { max-height: none; }

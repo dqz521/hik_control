@@ -10,6 +10,12 @@ from datetime import datetime
 import cv2
 import numpy as np
 
+try:
+    from PIL import Image, ImageDraw, ImageFont
+    _PIL_OK = True
+except Exception:
+    _PIL_OK = False
+
 import person_db
 
 # 调色板：为每个追踪目标分配不同颜色 (BGR)
@@ -80,7 +86,13 @@ class PersonTracker:
         # 追踪状态
         self.tracks = {}
         self.next_track_id = 1
-        self.track_timeout = 2.0
+        self.track_timeout = 3.0  # 遮挡断轨宽限（v4.24 由 2.0 上调，同时决定陌生人回溯窗口）
+        self.stranger_grace_max = 60.0  # 陌生人回溯硬上限（正常随 track 删除结束，此为长期存活兜底）
+
+        # 主画面叠加：人体框 F/R 大字身份行（v4.25）
+        self.overlay_id_interval = 15  # 每 N 个叠加帧刷新一次各轨迹 face/reid 最近邻分数
+        self._ov_tick = 0
+        self._ov_font = None           # PIL 中文字体（懒加载）
         self._max_dist = 150
 
         # 门线参数（顺时针旋转45°，上端缩短40% Y跨度：起点 0.20w + 0.4×0.80w = 0.52w）
@@ -245,6 +257,10 @@ class PersonTracker:
                 and self.frame_count % self.face_sample_interval == 0):
             self._collect_face_samples(original_frame)
 
+        # 陌生人事件宽限回溯：人脸/ReID 后验命中即修正历史记录（v4.24）
+        if self.tracks and self.frame_count % 5 == 1:
+            self._retry_stranger_identities()
+
         # 轨迹存活期间周期采集 Pose 骨骼签名（第三级身份票）
         if self.tracks and self.frame_count % self.pose_sample_interval == 3:
             self._collect_pose_samples(frame)
@@ -391,6 +407,7 @@ class PersonTracker:
                     "gait_kpts": deque(maxlen=self.gait_max_frames),  # 时序 COCO17 关键点，供步态识别
                     "gait_score": None,       # 最近一次步态匹配分数
                     "gait_harvested": False,  # 本次跨越是否成功自举步态样本
+                    "stranger_pending": [],   # 陌生人事件待回溯记录（v4.24，track 删除前持续后验）
                 }
 
     def _head_region(self, track, original_frame):
@@ -701,6 +718,29 @@ class PersonTracker:
             except Exception as e:
                 print(f"[Tracker] 人脸识别异常: {e}")
 
+        # 头像回退（v4.25）：人脸检测失败（出门背对/低头等，不分方向）时，
+        # 用人体全身框裁剪作为卡片头像，与 ReID 识别依据一致
+        if face_photo_path is None and original_frame is not None:
+            try:
+                x, y, bw, bh = track["bbox"]
+                sx, sy = self._scale_x, self._scale_y
+                x1 = max(0, int(x * sx))
+                y1 = max(0, int(y * sy))
+                x2 = min(original_frame.shape[1], int((x + bw) * sx))
+                y2 = min(original_frame.shape[0], int((y + bh) * sy))
+                if x2 > x1 and y2 > y1:
+                    crop = original_frame[y1:y2, x1:x2]
+                    _, body_jpeg = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 85])
+                    ts = now.strftime("%Y%m%d_%H%M%S")
+                    fname = f"cross_body_{tid}_{direction}_{ts}.jpg"
+                    fdir = os.path.join(os.path.dirname(__file__), "data", "faces")
+                    os.makedirs(fdir, exist_ok=True)
+                    with open(os.path.join(fdir, fname), "wb") as f:
+                        f.write(body_jpeg.tobytes())
+                    face_photo_path = f"data/faces/{fname}"
+            except Exception as e:
+                print(f"[Tracker] 人体框头像回退异常: {e}")
+
         # best-of-N 投票：票数优先，平票比最高相似度
         if candidates and self.face_recognizer is not None:
             votes = {}  # person_id -> [(sim, name), ...]
@@ -725,29 +765,21 @@ class PersonTracker:
                 confidence = face_score
                 identity_source = "face"
 
-        # ReID 身份投票：人脸失败时兜底（出门背对/低头场景，靠衣着体型）
+        # ReID 加权投票：人脸失败时兜底（出门背对/低头场景，靠衣着体型）
+        # v4.26：全窗口加权（每条样本 sim≥thresh 按 sim 累加，总分高者胜），
+        # 替代原票数制（高分单票输给低分多票）且不再截断最后 30 条
         reid_id_score = 0.0
         if person_id is None and self.reid_recognizer is not None:
-            reid_votes = {}  # person_id -> [(sim, name), ...]
-            for emb in self.get_reid_samples(tid)[-30:]:
-                try:
-                    m = self.reid_recognizer.match(emb)
-                except Exception:
-                    continue
-                # 出门时降低阈值（人脸不可见）
-                thresh = self.reid_id_threshold_exit if direction == "exit" else self.reid_id_threshold
-                if m and m[2] >= thresh:
-                    reid_votes.setdefault(m[0], []).append((m[2], m[1]))
-            if reid_votes:
-                win_pid = max(reid_votes, key=lambda p: (
-                    len(reid_votes[p]), max(s for s, _ in reid_votes[p])))
-                person_id = win_pid
-                person_name = reid_votes[win_pid][0][1]
-                reid_id_score = max(s for s, _ in reid_votes[win_pid])
+            # 出门时降低阈值（人脸不可见）
+            thresh = self.reid_id_threshold_exit if direction == "exit" else self.reid_id_threshold
+            v = self._reid_weighted_vote(self.get_reid_samples(tid), thresh)
+            if v:
+                person_id, person_name, vote_total, reid_id_score, _ = v
                 is_stranger = 0
                 confidence = reid_id_score
                 identity_source = "reid"
-                print(f"[Tracker] Track#{tid} ReID定身份: {person_name} sim={reid_id_score:.2f}")
+                print(f"[Tracker] Track#{tid} ReID定身份: {person_name} "
+                      f"sim={reid_id_score:.2f} total={vote_total:.2f}")
 
         # Gait 步态识别：人脸/ReID 均失败时，用时序关键点序列兜底
         gait_emb = None
@@ -847,7 +879,7 @@ class PersonTracker:
                 self._harvest_track_samples(
                     person_id, tid,
                     best_embedding if face_confirmed else None,
-                    best_det, face_photo_path)
+                    best_det, face_photo_path, direction)
 
             gait_harvest_ok = False
             if (person_id is not None and direction == "enter"
@@ -858,7 +890,7 @@ class PersonTracker:
             # 出门时生成步态候选，供前端步态关联页绑定
             gait_candidate = self._capture_gait_candidate(tid, track, direction, original_frame)
 
-            return {
+            ev = {
                 "id": record_id,
                 "track_id": tid,
                 "type": direction,
@@ -872,6 +904,20 @@ class PersonTracker:
                 "fusion": fusion,
                 "gait_candidate": gait_candidate,
             }
+            if person_id is None or identity_source == "reid":
+                # 身份回溯 watch（v4.24 陌生人 / v4.26 reid 来源复审改判）：
+                # 跨越瞬间背影样本最差，轨迹存活期用全窗口持续重投修正；
+                # 人脸来源不挂 watch（最强模态，不被背影 reid 推翻）
+                track["stranger_pending"].append({
+                    "record_id": record_id,
+                    "event": ev,
+                    "direction": direction,
+                    "person_id": person_id,
+                    "ts": time.time(),
+                    "flip_pid": None,
+                    "flip_count": 0,
+                })
+            return ev
         except Exception as e:
             print(f"[Tracker] 事件写入失败: {e}")
             return None
@@ -911,7 +957,176 @@ class PersonTracker:
             print(f"[Tracker] 步态候选采集异常: {e}")
             return None
 
-    def _harvest_track_samples(self, person_id, tid, face_emb, face_det, photo_path):
+    def _reid_weighted_vote(self, samples, thresh):
+        """ReID 加权投票（v4.26）：全窗口样本逐条匹配，sim≥thresh 才计票并按 sim 累加，
+        总分高者胜，平分比最高单分。替代旧票数制（高分单票会输给低分多票）。
+
+        返回 (win_pid, win_name, total, max_sim, scores) 或 None；
+        scores={pid: [total, max_sim, name]} 供复审比较原身份当前得分。
+        """
+        if not samples or self.reid_recognizer is None:
+            return None
+        scores = {}
+        for emb in samples:
+            try:
+                m = self.reid_recognizer.match(emb)
+            except Exception:
+                continue
+            if not m or m[2] < thresh:
+                continue
+            e = scores.setdefault(m[0], [0.0, 0.0, m[1]])
+            e[0] += m[2]
+            if m[2] > e[1]:
+                e[1] = m[2]
+        if not scores:
+            return None
+        win = max(scores, key=lambda p: (scores[p][0], scores[p][1]))
+        return win, scores[win][2], scores[win][0], scores[win][1], scores
+
+    def _retry_stranger_identities(self):
+        """轨迹身份回溯（v4.24 陌生人定身份 + v4.26 reid 来源复审改判）。
+
+        跨越瞬间（尤其出门背影刚转身）样本最差，轨迹存活期内用全窗口缓存
+        持续重投，命中即修正 access_records 与卡片事件对象（同一 dict 引用）。
+        纯缓存投票无新推理，宽限随 track 删除结束（硬上限 stranger_grace_max）。
+        """
+        now = time.time()
+        for tid, track in list(self.tracks.items()):
+            pending = track.get("stranger_pending")
+            if not pending:
+                continue
+            # 丢弃超宽限硬上限的记录（正常随 track 删除结束，此为长期存活兜底）
+            pending[:] = [p for p in pending if now - p["ts"] <= self.stranger_grace_max]
+            if not pending:
+                continue
+            for p in list(pending):
+                if p["person_id"] is None:
+                    self._resolve_stranger_record(tid, track, p, pending)
+                else:
+                    self._review_reid_record(tid, track, p, pending)
+
+    def _resolve_stranger_record(self, tid, track, p, pending):
+        """陌生人记录后验定身份：track 已定身份沿用 → 人脸投票 → ReID 加权投票。"""
+        person_id = person_name = source = None
+        score = 0.0
+        best_emb, best_det = None, 0.0
+
+        # 1) 轨迹已被后续跨越定身份：同一轨迹即同一人，直接沿用
+        if track.get("person_id") is not None:
+            person_id = track["person_id"]
+            person_name = track.get("name")
+            score = float(track.get("identity_score") or 0.0)
+            source = track.get("identity_source") or "track"
+        else:
+            # 2) 人脸投票（轨迹期缓存样本，规则同 _create_event）
+            if track.get("face_samples") and self.face_recognizer is not None:
+                votes = {}  # person_id -> [(sim, name), ...]
+                for emb, det in track["face_samples"]:
+                    if det > best_det:
+                        best_emb, best_det = emb, det
+                    try:
+                        m = self.face_recognizer.match(emb)
+                    except Exception:
+                        continue
+                    if m:
+                        votes.setdefault(m[0], []).append((m[2], m[1]))
+                if votes:
+                    win = max(votes, key=lambda x: (
+                        len(votes[x]), max(s for s, _ in votes[x])))
+                    person_id = win
+                    person_name = votes[win][0][1]
+                    score = max(s for s, _ in votes[win])
+                    source = "face"
+            # 3) ReID 加权投票（阈值按记录方向）
+            if person_id is None:
+                thresh = (self.reid_id_threshold_exit
+                          if p["direction"] == "exit" else self.reid_id_threshold)
+                v = self._reid_weighted_vote(self.get_reid_samples(tid), thresh)
+                if v:
+                    person_id, person_name, _t, score, _s = v
+                    source = "reid"
+        if person_id is None:
+            return
+        self._apply_retro_identity(tid, track, p, pending,
+                                   person_id, person_name, source, score,
+                                   best_emb, best_det, "回溯定身份")
+
+    def _review_reid_record(self, tid, track, p, pending):
+        """ReID 来源记录复审：全窗口加权投票，挑战者持续明显领先才改判。
+
+        护栏：挑战者总分 ≥ 现身份当前总分×1.15 且绝对领先 0.3，
+        且同一挑战者连续 2 轮领先，防止误翻/反复横跳。
+        """
+        thresh = (self.reid_id_threshold_exit
+                  if p["direction"] == "exit" else self.reid_id_threshold)
+        v = self._reid_weighted_vote(self.get_reid_samples(tid), thresh)
+        if not v:
+            return
+        win_pid, win_name, win_total, win_max, scores = v
+        if win_pid == p["person_id"]:
+            p["flip_pid"] = None
+            p["flip_count"] = 0
+            return
+        cur = scores.get(p["person_id"])
+        cur_total = cur[0] if cur else 0.0
+        if win_total < max(cur_total * 1.15, cur_total + 0.3):
+            p["flip_pid"] = None
+            p["flip_count"] = 0
+            return
+        if p.get("flip_pid") == win_pid:
+            p["flip_count"] += 1
+        else:
+            p["flip_pid"] = win_pid
+            p["flip_count"] = 1
+        if p["flip_count"] < 2:
+            return
+        old_name = (p.get("event") or {}).get("person_name")
+        print(f"[Tracker] Track#{tid} 回溯改判: {old_name}->{win_name} "
+              f"total={win_total:.2f} vs {cur_total:.2f} (record#{p['record_id']})")
+        self._apply_retro_identity(tid, track, p, pending,
+                                   win_pid, win_name, "reid", win_max,
+                                   None, 0.0, "回溯改判")
+
+    def _apply_retro_identity(self, tid, track, p, pending,
+                              person_id, person_name, source, score,
+                              best_emb, best_det, tag):
+        """回溯命中：UPDATE access_records + 卡片事件对象 + 轨迹身份 + 高分自举。"""
+        try:
+            person_db.update_access_record_identity(p["record_id"], person_id, person_name)
+        except Exception as e:
+            print(f"[Tracker] {tag}更新失败: {e}")
+            return
+        ev = p.get("event")
+        if ev is not None:
+            ev["person_id"] = person_id
+            ev["person_name"] = person_name
+            ev["is_stranger"] = False
+            ev["confidence"] = round(score, 3)
+            fusion = ev.get("fusion")
+            if fusion is not None:
+                fusion["source"] = source
+                if source == "face":
+                    fusion["face"] = round(score, 3)
+                elif source == "reid":
+                    fusion["reid"] = round(score, 3)
+        print(f"[Tracker] Track#{tid} {tag}: {person_name} "
+              f"sim={score:.2f} (record#{p['record_id']}, {source})")
+        track["name"] = person_name
+        track["person_id"] = person_id
+        track["identity_source"] = source
+        track["identity_score"] = round(score, 3)
+        pending.remove(p)
+        # 自举沿用高分护栏（face≥0.55 / reid≥0.65）
+        face_confirmed = source == "face" and score >= self.harvest_threshold
+        reid_confirmed = source == "reid" and score >= self.reid_id_threshold
+        if face_confirmed or reid_confirmed:
+            self._harvest_track_samples(
+                person_id, tid,
+                best_emb if face_confirmed else None,
+                best_det, None, p.get("direction"))
+
+    def _harvest_track_samples(self, person_id, tid, face_emb, face_det, photo_path,
+                               direction=None):
         """跨越事件身份确认后，立即把人脸 + ReID + Pose 签名写入图库（替代原门禁绑定自举）
 
         防污染护栏：
@@ -936,6 +1151,9 @@ class PersonTracker:
                         self.face_recognizer.invalidate_gallery()
                     print(f"[Tracker] 自举人脸样本: person_id={person_id} det={face_det:.2f}")
             if self.reid_recognizer is not None:
+                # v4.27: 按跨越方向标注来源（auto_cross_enter/exit），
+                # 供正背配对数据集（embedding 翻译器训练）使用
+                reid_source = f"auto_cross_{direction}" if direction else "auto_cross"
                 added = 0
                 for emb in self.get_reid_samples(tid)[-30:]:
                     # 防污染：该样本更像他人则丢弃
@@ -947,7 +1165,7 @@ class PersonTracker:
                     quality = m[2] if m else 0.5
                     if person_db.store_sample_dedup(
                             person_id, emb, det_score=quality,
-                            source="auto_cross", sample_type="reid"):
+                            source=reid_source, sample_type="reid"):
                         added += 1
                     if added >= 5:
                         break
@@ -1002,6 +1220,88 @@ class PersonTracker:
     # ============================================================
     # 主帧叠加
     # ============================================================
+    _OV_FONT_PATHS = [
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",  # 文泉驿正黑（生产服务器已装）
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    ]
+
+    def _get_ov_font(self):
+        """叠加用中文字体懒加载（cv2.putText 无法渲染中文）"""
+        if not _PIL_OK:
+            return None
+        if self._ov_font is None:
+            for p in self._OV_FONT_PATHS:
+                if os.path.isfile(p):
+                    try:
+                        self._ov_font = ImageFont.truetype(p, 40)
+                        break
+                    except Exception:
+                        continue
+            if self._ov_font is None:
+                try:
+                    self._ov_font = ImageFont.load_default()
+                except Exception:
+                    return None
+        return self._ov_font
+
+    def _update_overlay_ids(self):
+        """刷新各轨迹的 face/reid 最近邻分数（纯余弦点积，无推理）"""
+        for tid, track in self.tracks.items():
+            face_best = None
+            if self.face_recognizer is not None:
+                for emb, _ in track.get("face_samples", []):
+                    try:
+                        m = self.face_recognizer.best_sim(emb)
+                    except Exception:
+                        continue
+                    if m and (face_best is None or m[2] > face_best[2]):
+                        face_best = m
+            track["ov_face"] = (face_best[1], face_best[2]) if face_best else None
+            reid_best = None
+            if self.reid_recognizer is not None:
+                for emb in list(track.get("reid_samples", []))[-10:]:
+                    try:
+                        m = self.reid_recognizer.best_sim(emb)
+                    except Exception:
+                        continue
+                    if m and (reid_best is None or m[2] > reid_best[2]):
+                        reid_best = m
+            track["ov_reid"] = (reid_best[1], reid_best[2]) if reid_best else None
+
+    def _draw_overlay_ids(self, frame):
+        """PIL 绘制人体框上方的 F/R 大字身份行（达阈值绿色，未达橙色）"""
+        font = self._get_ov_font()
+        if font is None:
+            return frame
+        img = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+        draw = ImageDraw.Draw(img)
+        sx, sy = self._scale_x, self._scale_y
+        line_h = 48
+        for tid, track in self.tracks.items():
+            lines = []
+            fv = track.get("ov_face")
+            if fv:
+                lines.append((f"F {fv[0]} {fv[1]:.2f}",
+                              (0, 230, 100) if fv[1] >= 0.42 else (255, 170, 40)))
+            rv = track.get("ov_reid")
+            if rv:
+                lines.append((f"R {rv[0]} {rv[1]:.2f}",
+                              (0, 230, 100) if rv[1] >= 0.55 else (255, 170, 40)))
+            if not lines:
+                continue
+            x, y, bw, bh = track["bbox"]
+            ox, oy = int(x * sx), int(y * sy)
+            ty = oy - line_h * len(lines) - 4
+            if ty < 0:
+                ty = oy + 4  # 顶部越界则放框内
+            for text, color in lines:
+                tw = int(draw.textlength(text, font=font))
+                draw.rectangle([ox - 2, ty - 2, ox + tw + 8, ty + line_h - 6],
+                               fill=(10, 14, 22))
+                draw.text((ox + 3, ty), text, font=font, fill=color)
+                ty += line_h
+        return cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
+
     def overlay_bodies(self, frame):
         """主帧叠加：人体框 + 彩色轨迹 + 方向箭头 + 门线"""
         h, w = frame.shape[:2]
@@ -1019,11 +1319,6 @@ class PersonTracker:
 
             # 人体框
             cv2.rectangle(frame, (ox, oy), (ox + ow, oy + oh), color, 2)
-
-            # 标签
-            label = track.get("name") or f"#{tid}"
-            cv2.putText(frame, label, (ox, oy - 6),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1, cv2.LINE_AA)
 
             # 彩色轨迹
             path = track["path"]
@@ -1049,6 +1344,12 @@ class PersonTracker:
                 else:
                     cv2.arrowedLine(frame, (cx, cy + 20), (cx, cy - 20),
                                     arrow_color, 2, tipLength=0.4)
+
+        # F/R 大字身份行（v4.25）：分数每 overlay_id_interval 帧刷新一次，逐帧 PIL 绘制
+        self._ov_tick += 1
+        if self._ov_tick % self.overlay_id_interval == 0:
+            self._update_overlay_ids()
+        frame = self._draw_overlay_ids(frame)
 
         return frame
 
@@ -1481,11 +1782,13 @@ class PersonTracker:
         for ev in events:
             tid = ev.get("track_id")
             track = self.tracks.get(tid) if tid is not None else None
-            fusion = (track.get("fusion") if track else None) or ev.get("fusion") or {
+            # v4.24：身份字段一律用事件冻结值（track 活体值仅在老事件缺 fusion 时兜底），
+            # 避免同一轨迹再次跨越后旧卡片混显新事件的分数/来源
+            fusion = ev.get("fusion") or (track.get("fusion") if track else None) or {
                 "door": 0.0, "face": float(ev.get("confidence", 0.0) or 0.0),
                 "reid": 0.0, "gait": 0.0, "pose": 0.0,
                 "score": float(ev.get("confidence", 0.0) or 0.0),
-                "source": track.get("identity_source") if track else "unknown",
+                "source": "unknown",
             }
             out.append({
                 "id": ev.get("id"),
@@ -1498,8 +1801,8 @@ class PersonTracker:
                 "zone": ev.get("zone"),
                 "pose_desc": track.get("pose_desc") if track else None,
                 "pose_kp_count": track.get("pose_kp_count") if track else 0,
-                "identity_source": track.get("identity_source") if track else "unknown",
-                "identity_score": track.get("identity_score") if track else float(ev.get("confidence", 0.0) or 0.0),
+                "identity_source": fusion.get("source", "unknown"),
+                "identity_score": float(ev.get("confidence", 0.0) or 0.0),
                 "fusion": fusion,
                 "timestamp": ev.get("timestamp"),
             })

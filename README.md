@@ -84,6 +84,12 @@ correlator      = VerificationCorrelator(door_capture=door_capture, face_recogni
 
 | 版本 | 日期 | 关键变更 |
 |---|---|---|
+| v4.27 | 08-03 | **正背配对数据集开工**：reid 自举样本来源按跨越方向标注 `auto_cross_enter`/`auto_cross_exit`（跨越+回溯两处自举都标，face/pose/gait 不变），`person_db` 配额判定改 startswith 兼容（仍走 auto 20 槽）；`reid_crops` 磁盘上限 1k→1w。为残差翻译器（正面 emb→背面 emb）攒训练配对，方案见 `残差翻译器9月30日部署.md`（配对组≥500、覆盖≥12 人后开工） |
+| v4.25.3 | 08-03 | **sticky 视频修复**：`.dashboard` 原 `height:100%`+`max-height:calc(100vh-130px)` 把 grid 锁死在首屏高，sticky 视频滚一屏后随 grid 滚走（用户看到"只剩半截"）；末尾追加覆盖 `height:auto;min-height:100%;max-height:none` 修复。Playwright 无头浏览器实测：主滚动容器 `main.main-content` 下滚 284px 后 `.panel-left` 钉在视口 y=109 不动 |
+| v4.26 | 08-03 | **ReID 全窗口加权投票**：票数制（票数优先平票比 sim，高分单票输低分多票）→ 加权制（每条样本 sim≥阈值按 sim 累加，总分高者胜平分比最高单分），投票窗口从最后 30 条扩到全缓冲（80 条），跨越瞬间与回溯共用 `_reid_weighted_vote`；**ReID 来源记录复审改判**：回溯 watch 从仅陌生人扩展到 reid 来源事件（人脸来源不挂，最强模态不被背影推翻），轨迹存活期全窗口重投，挑战者总分 ≥现身份×1.15 且 +0.3、连续 2 轮同一挑战者领先才改判（UPDATE 记录+卡片+轨迹身份+高分自举），解决出门跨越瞬间样本最差（刚转身）定错名字永不修正的问题 |
+| v4.25 | 08-03 | **头像人体框回退**：跨越瞬间人脸检测失败（出门背对/低头，不分方向）时用人体全身框裁剪作为卡片头像（cross_body_*，人脸优先不变）；**识别记录卡片滚动 30 条**（/api/recognition/recent cap 10→30，列表限高滚动）；**最近开门记录 30 条 + 3s 自动刷新**（此前仅初始化加载一次）；**视频面板 sticky 跟随滚动**；**主画面人体框 F/R 大字身份行**：PIL 中文字体（文泉驿，修复 cv2 中文渲染为 ? 的问题），每轨迹显示 face/reid 最近邻名字+原始分（best_sim 无阈值新方法），达阈值绿色未达橙色 |
+| v4.24 | 08-03 | **陌生人宽限回溯**：陌生人事件挂轨迹，track 删除前人脸/ReID 后验命中即 UPDATE access_records 与卡片（复用 update_access_record_identity；人脸≥0.42 投票 / ReID 进门 0.65 出门 0.55，每 5 帧纯缓存重试）；track_timeout 2→3s（减少遮挡断轨丢样本+拉长回溯窗口）；识别卡片 fusion/source/score 改事件冻结值消除新旧事件混显。**部署改 systemd 重启**：发现 hik_control.service（Restart=always）与 start.sh 双管导致双实例端口竞争（日志 Address already in use 刷屏），sync_ct202.py 重启改为 `systemctl restart hik_control` |
+| v4.23 | 08-03 | **修复监控面板主码流卡顿**：RTSP 读取/处理拆分为双线程（读取线程全速排空 socket 只留最新帧，处理线程追不上就丢帧）。根因：单线程 1440p 双路 JPEG 编码+检测实测 66ms/帧 > 40ms 帧间隔，UDP 缓冲溢出丢包 → H264 花屏、每 ~3 分钟断流重连。附带发现：v4.20 全帧 pose 采集因 `frame_count % 1 == 3` 恒假实际从未生效，线上 gait 采集等于一直停用 |
 | v4.22 | 08-02 | 人脸管理改「体征管理」：卡片显示 人脸/ReID/步态 样本计数，新增三模态删除按钮（DELETE /api/samples/<pid>/<type>，face 同时清主特征） |
 | v4.21 | 08-02 | 步态预处理重写为 OpenGait 官方 skeleton map 管线（KNN 补齐/髋部居中/身高缩放/sigma=8 骨+关节双通道/对齐裁剪），修复特征坍缩（修复前纯噪声余弦 0.8）；实测高位俯视下区分度仍弱（同人 0.89-0.99 vs 跨人 0.93-0.95），gait 身份阈值 0.55→0.97 防误投 |
 | v4.20 | 08-02 | 步态关键点全帧采集（生产 pose_sample_interval 10→1、gait_max_frames 60→150；监督页 pose 每帧采集）——SkeletonGait 官方 all_ordered 全帧率序列，抽稀会破坏时序 |

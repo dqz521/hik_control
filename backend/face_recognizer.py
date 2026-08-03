@@ -123,6 +123,15 @@ class FaceRecognizer:
             return (best_entry["person_id"], best_entry["name"], round(best_sim, 3))
         return None
 
+    def best_sim(self, embedding):
+        """不看阈值，返回图库最近邻 (person_id, name, sim) 或 None（画面叠加显示用）"""
+        self._refresh_gallery()
+        if not self._gallery or embedding is None:
+            return None
+        best_entry = max(self._gallery, key=lambda e: float(np.dot(embedding, e["embedding"])))
+        sim = float(np.dot(embedding, best_entry["embedding"]))
+        return (best_entry["person_id"], best_entry["name"], round(sim, 3))
+
     def recognize(self, frame_bgr):
         """
         完整识别流程：检测人脸 → 提取特征 → 匹配身份

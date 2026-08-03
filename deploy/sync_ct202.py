@@ -48,14 +48,11 @@ err = e.read().decode()
 if err:
     print("pip stderr:", err[:500])
 
-# 重启（使用 start.sh 以启用 GPU 的 LD_LIBRARY_PATH）
-c.exec_command("pkill -9 -f 'python.*app.py' 2>/dev/null")
-time.sleep(2)
-ch = c.get_transport().open_session()
-ch.exec_command("bash /opt/hik_control/start.sh")
-ch.close()
-print("重启中（GPU 模式）...")
-time.sleep(12)
+# 重启（v4.24 起改用 systemd：hik_control.service 是唯一管理者，自带 GPU LD_LIBRARY_PATH
+# 与 Restart=always 看门狗；旧的 pkill+start.sh 会与 systemd 自动重启竞争产生双实例）
+c.exec_command("systemctl restart hik_control")
+print("重启中（systemd GPU 模式）...")
+time.sleep(15)
 
 i, o, e = c.exec_command("curl -s http://127.0.0.1:10110/api/health", timeout=10)
 o.channel.settimeout(10)

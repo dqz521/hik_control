@@ -127,7 +127,7 @@ _reid_body_crops = []        # 最近 N 个人体框截图
 _reid_body_crops_lock = threading.Lock()
 _REID_CROP_DIR = os.path.join(os.path.dirname(__file__), "data", "reid_crops")
 _REID_CROP_MAX = 9           # 前端显示数量
-_REID_CROP_KEEP = 1000       # 磁盘最多保留张数
+_REID_CROP_KEEP = 10000      # 磁盘最多保留张数（v4.27: 1k→1w，攒配对数据集）
 
 
 def _capture_door_body_crops(snapshot_bytes):
@@ -449,22 +449,25 @@ rtsp_frame_lock = threading.Lock()
 rtsp_connected = False
 rtsp_cap = None
 rtsp_thread = None
+rtsp_process_thread = None
+# 读取线程 → 处理线程的最新帧槽位（处理不过来就丢帧，绝不让 socket 缓冲积压）
+rtsp_latest_frame = None   # (seq, frame)
+rtsp_latest_cond = threading.Condition()
 debug_viewers = 0          # 调试流活跃观看者计数
 debug_mode = "combined"    # 调试画面模式: combined/door/face/body/pose
 detect_frame_counter = 0   # 门检测帧计数器
 
-def rtsp_capture_loop():
-    """后台线程：持续从 RTSP 流读取帧"""
-    global rtsp_frame, rtsp_debug_frame, rtsp_raw_jpeg
-    global rtsp_connected, rtsp_cap, detect_frame_counter
-    global person_events
+def rtsp_reader_loop():
+    """读取线程：全速从 RTSP 拉流解码，只保留最新帧。
+
+    v4.23 拆分原因：单线程边读边处理时，1440p 双路 JPEG 编码+检测约 66ms/帧
+    超过 40ms 帧间隔，UDP socket 缓冲溢出丢包 → H264 花屏/断流重连 → 面板卡顿。
+    读取独立成线程后始终按 25fps 排空 socket，处理慢只丢帧、不丢包。
+    """
+    global rtsp_latest_frame, rtsp_connected, rtsp_cap
 
     rtsp_url = CAMERA_CONFIG["rtsp_main"]  # 主码流 H.264 1440p
-
-    # 缓存上次门检测结果（降频复用）
-    last_scores = door_state["scores"]
-    last_is_open = False
-    last_confidence = 0.0
+    seq = 0
 
     while True:
         try:
@@ -480,118 +483,144 @@ def rtsp_capture_loop():
             rtsp_cap = cap
             rtsp_connected = True
             print(f"[RTSP] 摄像头连接成功！分辨率: {cap.get(cv2.CAP_PROP_FRAME_WIDTH)}x{cap.get(cv2.CAP_PROP_FRAME_HEIGHT)}")
-            print(f"[DoorDetector] 视觉门检测器已启动（前30帧用于校准参考帧）")
 
             while True:
                 ret, frame = cap.read()
                 if not ret:
                     print("[RTSP] 读取帧失败，重新连接...")
                     break
-
-                detect_frame_counter += 1
-
-                # ---- 保存原始帧（无叠加，供开门截图人体检测使用）----
-                _, raw_jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
-                with rtsp_frame_lock:
-                    rtsp_raw_jpeg = raw_jpeg.tobytes()
-
-                # ---- 跳帧：每2帧处理1帧（12.5fps，平衡处理质量与CPU） ----
-                if detect_frame_counter % 2 != 0:
-                    continue
-
-                # ---- 视觉门状态检测 ----
-                is_open_visual, confidence, _, scores = door_detector.detect(frame)
-                last_is_open = bool(is_open_visual)
-                last_confidence = round(float(confidence), 2)
-                last_scores = scores
-
-                door_state["visual_detected"] = last_is_open
-                door_state["visual_confidence"] = last_confidence
-                door_state["scores"] = last_scores
-                door_state["is_open"] = last_is_open
-                person_tracker.door_state = door_state  # 注入门状态供计数判断
-
-                # ---- 记录开门事件 ----
-                record_door_event()
-
-                # ---- 人员追踪（YOLO: 960x540 高分辨率推理）----
-                small_frame = cv2.resize(frame, (960, 540))
-                _, pevents = person_tracker.process_frame(small_frame, original_frame=frame)
-                # ==== 自动开门（工作日 8:00~18:00，exit 方向，30s 冷却） ====
-                if AUTO_OPEN_CONFIG.get("enabled"):
-                    now_dt = datetime.now()
-                    wday = now_dt.weekday()
-                    hour = now_dt.hour
-                    if wday in AUTO_OPEN_CONFIG.get("work_days", [0,1,2,3,4]) and \
-                       AUTO_OPEN_CONFIG.get("work_start_hour", 8) <= hour < AUTO_OPEN_CONFIG.get("work_end_hour", 18):
-                        for ev in (pevents or []):
-                            if ev.get("direction") == "exit" and not ev.get("is_stranger") \
-                               and ev.get("person_id") in AUTO_OPEN_CONFIG.get("person_ids", []):
-                                pid = ev["person_id"]
-                                if time.time() - _auto_open_last.get(pid, 0) >= AUTO_OPEN_CONFIG.get("cooldown", 30):
-                                    _auto_open_last[pid] = time.time()
-                                    hik_door_control("open")
-                # ==== 自动开门结束 ====
-                try:
-                    # 逐帧填充轨迹 ReID 样本（供跨越高分自举使用）
-                    person_tracker.collect_reid_samples(small_frame)
-                except Exception as e:
-                    print(f"[ReID] 逐帧采集异常: {e}")
-                if pevents:
-                    with person_events_lock:
-                        person_events.extend(pevents)
-                        if len(person_events) > 50:
-                            person_events = person_events[-50:]
-                    socketio.emit("person_events", pevents)
-                    # 保存出门步态候选
-                    for ev in pevents:
-                        if ev.get("gait_candidate"):
-                            _store_gait_candidate(ev["gait_candidate"])
-                    try:
-                        inside = person_db.get_currently_inside()
-                        socketio.emit("personnel_update", {
-                            "inside_count": len(inside),
-                            "inside_persons": inside
-                        })
-                    except Exception:
-                        pass
-
-                # ---- 实时识别（人脸+姿态+进出推测，每5个处理帧一次）----
-                if detect_frame_counter % 15 == 0:
-                    person_tracker.run_live_detection(frame)
-
-                # ---- 人体框 + 方向箭头叠加 ----
-                frame = person_tracker.overlay_bodies(frame)
-
-                # ---- 叠加 HUD 信息到原帧 ----
-                frame = overlay_hud(frame)
-
-                # ---- 编码主帧 ----
-                _, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 70])
-
-                # ---- 调试帧：仅有人观看时生成（懒加载，按 debug_mode） ----
-                if debug_viewers > 0:
-                    person_tracker.run_face_detection(frame)
-                    if debug_mode == "combined":
-                        dbg = person_tracker.generate_combined_debug_frame(frame, door_detector)
-                    else:
-                        dbg = person_tracker.generate_debug_panel(frame, debug_mode, door_detector)
-                    _, dbg_jpeg = cv2.imencode(".jpg", dbg, [cv2.IMWRITE_JPEG_QUALITY, 65])
-                    with rtsp_frame_lock:
-                        rtsp_frame = jpeg.tobytes()
-                        rtsp_debug_frame = dbg_jpeg.tobytes()
-                else:
-                    with rtsp_frame_lock:
-                        rtsp_frame = jpeg.tobytes()
+                seq += 1
+                with rtsp_latest_cond:
+                    rtsp_latest_frame = (seq, frame)
+                    rtsp_latest_cond.notify()
 
         except Exception as e:
-            print(f"[RTSP] 异常: {e}，5秒后重试...")
+            print(f"[RTSP] 读取异常: {e}，5秒后重试...")
         finally:
             rtsp_connected = False
             if rtsp_cap is not None:
                 rtsp_cap.release()
                 rtsp_cap = None
             time.sleep(5)
+
+
+def rtsp_process_loop():
+    """处理线程：消费最新帧做检测/追踪/叠加/编码，追不上就丢帧保实时。"""
+    global rtsp_frame, rtsp_debug_frame, rtsp_raw_jpeg
+    global detect_frame_counter
+    global person_events
+
+    print(f"[DoorDetector] 视觉门检测器已启动（前30帧用于校准参考帧）")
+
+    # 缓存上次门检测结果（降频复用）
+    last_scores = door_state["scores"]
+    last_is_open = False
+    last_confidence = 0.0
+
+    last_seq = 0
+    while True:
+        # 等待新帧（读取线程断流时继续等待）
+        with rtsp_latest_cond:
+            while rtsp_latest_frame is None or rtsp_latest_frame[0] == last_seq:
+                rtsp_latest_cond.wait(timeout=5)
+            last_seq, frame = rtsp_latest_frame
+
+        try:
+            detect_frame_counter += 1
+
+            # ---- 保存原始帧（无叠加，供开门截图人体检测使用）----
+            _, raw_jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+            with rtsp_frame_lock:
+                rtsp_raw_jpeg = raw_jpeg.tobytes()
+
+            # ---- 视觉门状态检测 ----
+            is_open_visual, confidence, _, scores = door_detector.detect(frame)
+            last_is_open = bool(is_open_visual)
+            last_confidence = round(float(confidence), 2)
+            last_scores = scores
+
+            door_state["visual_detected"] = last_is_open
+            door_state["visual_confidence"] = last_confidence
+            door_state["scores"] = last_scores
+            door_state["is_open"] = last_is_open
+            person_tracker.door_state = door_state  # 注入门状态供计数判断
+
+            # ---- 记录开门事件 ----
+            record_door_event()
+
+            # ---- 人员追踪（YOLO: 960x540 高分辨率推理）----
+            small_frame = cv2.resize(frame, (960, 540))
+            _, pevents = person_tracker.process_frame(small_frame, original_frame=frame)
+            # ==== 自动开门（工作日 8:00~18:00，exit 方向，30s 冷却） ====
+            if AUTO_OPEN_CONFIG.get("enabled"):
+                now_dt = datetime.now()
+                wday = now_dt.weekday()
+                hour = now_dt.hour
+                if wday in AUTO_OPEN_CONFIG.get("work_days", [0,1,2,3,4]) and \
+                   AUTO_OPEN_CONFIG.get("work_start_hour", 8) <= hour < AUTO_OPEN_CONFIG.get("work_end_hour", 18):
+                    for ev in (pevents or []):
+                        if ev.get("direction") == "exit" and not ev.get("is_stranger") \
+                           and ev.get("person_id") in AUTO_OPEN_CONFIG.get("person_ids", []):
+                            pid = ev["person_id"]
+                            if time.time() - _auto_open_last.get(pid, 0) >= AUTO_OPEN_CONFIG.get("cooldown", 30):
+                                _auto_open_last[pid] = time.time()
+                                hik_door_control("open")
+            # ==== 自动开门结束 ====
+            try:
+                # 逐帧填充轨迹 ReID 样本（供跨越高分自举使用）
+                person_tracker.collect_reid_samples(small_frame)
+            except Exception as e:
+                print(f"[ReID] 逐帧采集异常: {e}")
+            if pevents:
+                with person_events_lock:
+                    person_events.extend(pevents)
+                    if len(person_events) > 50:
+                        person_events = person_events[-50:]
+                socketio.emit("person_events", pevents)
+                # 保存出门步态候选
+                for ev in pevents:
+                    if ev.get("gait_candidate"):
+                        _store_gait_candidate(ev["gait_candidate"])
+                try:
+                    inside = person_db.get_currently_inside()
+                    socketio.emit("personnel_update", {
+                        "inside_count": len(inside),
+                        "inside_persons": inside
+                    })
+                except Exception:
+                    pass
+
+            # ---- 实时识别（人脸+姿态+进出推测，约每0.6s一次）----
+            if detect_frame_counter % 6 == 0:
+                person_tracker.run_live_detection(frame)
+
+            # ---- 人体框 + 方向箭头叠加 ----
+            frame = person_tracker.overlay_bodies(frame)
+
+            # ---- 叠加 HUD 信息到原帧 ----
+            frame = overlay_hud(frame)
+
+            # ---- 编码主帧 ----
+            _, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 70])
+
+            # ---- 调试帧：仅有人观看时生成（懒加载，按 debug_mode） ----
+            if debug_viewers > 0:
+                person_tracker.run_face_detection(frame)
+                if debug_mode == "combined":
+                    dbg = person_tracker.generate_combined_debug_frame(frame, door_detector)
+                else:
+                    dbg = person_tracker.generate_debug_panel(frame, debug_mode, door_detector)
+                _, dbg_jpeg = cv2.imencode(".jpg", dbg, [cv2.IMWRITE_JPEG_QUALITY, 65])
+                with rtsp_frame_lock:
+                    rtsp_frame = jpeg.tobytes()
+                    rtsp_debug_frame = dbg_jpeg.tobytes()
+            else:
+                with rtsp_frame_lock:
+                    rtsp_frame = jpeg.tobytes()
+
+        except Exception as e:
+            print(f"[RTSP] 处理异常: {e}")
+            time.sleep(0.5)
 
 
 # 主画面 HUD 文字放大倍数（400%）
@@ -657,12 +686,16 @@ def overlay_hud(frame):
 
 
 def start_rtsp_capture():
-    """启动 RTSP 捕获线程"""
-    global rtsp_thread
+    """启动 RTSP 读取线程 + 处理线程"""
+    global rtsp_thread, rtsp_process_thread
     if rtsp_thread is None or not rtsp_thread.is_alive():
-        rtsp_thread = threading.Thread(target=rtsp_capture_loop, daemon=True)
+        rtsp_thread = threading.Thread(target=rtsp_reader_loop, daemon=True)
         rtsp_thread.start()
-        print("[RTSP] 视频捕获线程已启动")
+        print("[RTSP] 视频读取线程已启动")
+    if rtsp_process_thread is None or not rtsp_process_thread.is_alive():
+        rtsp_process_thread = threading.Thread(target=rtsp_process_loop, daemon=True)
+        rtsp_process_thread.start()
+        print("[RTSP] 帧处理线程已启动")
 
 # ============================================================
 # 模拟监控画面生成（RTSP 不可用时的回退方案）
@@ -923,7 +956,7 @@ def detection_live():
 @app.route("/api/recognition/recent", methods=["GET"])
 def recognition_recent():
     """最近若干条人脸+姿态+方向+融合分数识别记录，供第一页浮动展示"""
-    limit = min(request.args.get("limit", 3, type=int), 10)
+    limit = min(request.args.get("limit", 3, type=int), 30)  # v4.25: 识别记录卡片滚动查看 30 条
     return jsonify({
         "code": 0,
         "data": person_tracker.get_recent_recognitions(limit=limit),

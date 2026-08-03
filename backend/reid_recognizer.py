@@ -187,6 +187,19 @@ class ReIDRecognizer:
             return best["person_id"], best["name"], round(sim, 3)
         return None
 
+    def best_sim(self, embedding):
+        """不看阈值，返回图库最近邻 (person_id, name, sim) 或 None（画面叠加显示用）"""
+        if embedding is None:
+            return None
+        self._refresh_gallery()
+        if not self._gallery:
+            return None
+        best = max(self._gallery, key=lambda x: float(
+            np.dot(embedding, x["embedding"])
+        ))
+        sim = float(np.dot(embedding, best["embedding"]))
+        return best["person_id"], best["name"], round(sim, 3)
+
 
 # ── 辅助 ──────────────────────────────────────────────────────
 

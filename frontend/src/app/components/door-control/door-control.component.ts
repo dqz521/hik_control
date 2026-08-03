@@ -90,6 +90,8 @@ export class DoorControlComponent implements OnInit, OnDestroy, AfterViewInit {
     setInterval(() => this.pollScores(), 1000);
     this.loadStats();
     this.loadRecentOpens();
+    // 开门记录每 3s 刷新一次（v4.25）
+    setInterval(() => this.loadRecentOpens(), 3000);
     this.loadLiveDetection();
     setInterval(() => this.loadLiveDetection(), 2000);
     this.loadRecentRecognitions();
@@ -146,7 +148,7 @@ export class DoorControlComponent implements OnInit, OnDestroy, AfterViewInit {
 
   /** 加载最近开门记录 */
   loadRecentOpens(): void {
-    this.doorService.getRecentOpens(10).subscribe({
+    this.doorService.getRecentOpens(30).subscribe({
       next: (res) => {
         if (res.code === 0) {
           this.recentOpens = res.data;
@@ -184,7 +186,7 @@ export class DoorControlComponent implements OnInit, OnDestroy, AfterViewInit {
 
   /** 加载最近识别记录（人脸+姿态+方向+融合分数） */
   loadRecentRecognitions(): void {
-    this.http.get<any>('/api/recognition/recent?limit=3').subscribe({
+    this.http.get<any>('/api/recognition/recent?limit=30').subscribe({
       next: (res) => {
         if (res && res.code === 0 && Array.isArray(res.data)) {
           this.recentRecognitions = res.data;

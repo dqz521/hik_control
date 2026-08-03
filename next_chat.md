@@ -1,17 +1,27 @@
-# 下次对话上下文交接（2026-08-02 深夜）
+# 下次对话上下文交接（2026-08-03 深夜）
 
-> 本文档用于下次会话快速恢复上下文。最后更新：v4.22 之后。
+> 本文档用于下次会话快速恢复上下文。最后更新：v4.27 收工。
+
+## 0. 本次会话（08-03 晚）新增事实
+
+- v4.25.3 sticky 修复已部署并经 Playwright 无头浏览器滚动实测通过；用户侧若再报"只剩半截"先让其 Ctrl+F5（main.js 无哈希有缓存风险）
+- ReID 自举全天活跃：08-03 当天 auto_cross reid +206 条（09-17 点每小时都有），face +44；手动 reid 样本 9 条（face manual 为 0）
+- 早上 09:00-11:02 应用日志丢失（进程被 SIGKILL + 块缓冲未 flush + 日志截断重开），现 backend.log 只覆盖 13:21-17:36
+- 结论备忘：reid 样本**无时间老化**，淘汰只看 det_score 质量分 → 新衣服样本质量分 0.5 天然劣势，图库偏旧衣服；`match()` 全局最近邻无亚军 margin，库变密误认底噪会涨。改进方向（未实施）：淘汰加时间衰减、match 加 margin
+- reid 样本 photo_path 留存率 0%；配对数据集靠 embedding + direction 标注（v4.27），翻译器方案已定稿于 `残差翻译器9月30日部署.md`
 
 ## 1. 环境与部署
 
 - **项目根**：`C:\crestron\coding\hik_control`（Windows 本机，无 torch；`py` 可用，`python` 命令在 Git Bash 中是坏的商店占位符）
 - **生产服务器**：`root@192.168.0.77` / `aaaAAA111`，路径 `/opt/hik_control/`
   - 后端 venv：`/opt/hik_control/backend/.venv/bin/python3`
-  - 启动：`bash /opt/hik_control/start.sh`（必须用它，设置 GPU LD_LIBRARY_PATH）
+  - 启动：已由 systemd 托管（见下方部署节），`start.sh` 仅由 service 单元内部调用，勿手动执行
   - 日志：`/opt/hik_control/logs/backend.log`
   - DB：`/opt/hik_control/backend/data/personnel.db`（备份在同目录 `.bak_*`）
   - GPU：RTX 4060 Ti 8GB；torch 2.13、torchreid 0.2.5、onnxruntime-gpu 1.23.2
 - **部署**：本机 `py deploy/sync_ct202.py`（后端文件清单在脚本内硬编码）→ 健康检查 `py deploy/check_dep.py`
+  - **重启已改 systemd（v4.24）**：`systemctl restart hik_control`。服务单元 `/etc/systemd/system/hik_control.service`（Restart=always 看门狗，日志 append 到 backend.log）。**不要再用 pkill+start.sh**——会与 systemd 自动重启竞争产生双实例抢 10110 端口
+  - stdout 有块缓冲（systemd 未设 PYTHONUNBUFFERED），日志打印会延迟几分钟出现，功能不受影响
 - **快速上传单文件**：paramiko/scp 脚本模式见 `deploy/upload_labeled.py`
 - **pkill 坑**：远程命令含进程名时 `pkill -f` 会自杀 ssh，必须用 `'[x]xx'` 括号写法
 - **NVR**：192.168.0.29（admin/asdASD321），track 301=CH3 前台；回放 URL `rtsp://.../Streaming/tracks/301?starttime=YYYYMMDDTHHMMSSZ&endtime=...`，下载慢于实时（5 分钟片需 6-12 分钟），用 `timeout -s INT` 让 ffmpeg 优雅退出保 moov
@@ -21,6 +31,12 @@
 
 | 版本 | 内容 |
 |---|---|
+| v4.26 | **ReID 加权投票+复审改判**：票数制→全窗口（80 条）加权制（Σ sim 高者胜，`_reid_weighted_vote` 跨越/回溯共用）；回溯 watch 扩到 reid 来源事件（`stranger_pending` 记录含 person_id/flip_pid/flip_count），挑战者总分≥现身份×1.15 且+0.3、连续 2 轮领先才改判（`_review_reid_record`→`_apply_retro_identity`）；人脸来源事件不挂复审。**待观察**：真实改判案例（日志 `回溯改判: A->B total=x vs y`）、加权制下出门误识率变化 |
+| v4.27 | **正背配对数据集开工**：reid 自举样本来源按方向标注 `auto_cross_enter`/`auto_cross_exit`（跨越+回溯两处自举都标，face/pose/gait 不变）；`person_db.py` 配额判定改 startswith 兼容；`reid_crops` 磁盘上限 1k→1w。目的：攒残差翻译器（正面 emb→背面 emb）训练配对集，**完整部署方案见 `残差翻译器9月30日部署.md`**，预定样本攒够（配对组≥500、覆盖≥12 人，约 9 月底）后按该文档开工 |
+| v4.25.3 | **sticky 视频修复**（v4.25.1~3）：`.dashboard` 原规则有 `height:100%` + `max-height:calc(100vh-130px)`，grid 被锁死在首屏高，sticky 视频滚一屏后随 grid 滚走（用户看到"只剩下半截"）。修复=末尾追加覆盖 `height:auto;min-height:100%;max-height:none`。已用 Playwright 无头浏览器滚动 284px 实测：`.panel-left` 钉在视口 y=109 不动。主滚动容器是 `main.main-content`（不是 window） |
+| v4.25 | **头像人体框回退**（人脸失败用 cross_body_* 全身裁剪，已上线验证：exit 记录 reid 0.766 + 人体照）；识别记录滚动 30 条（cap 10→30）；开门记录 30 条 + 3s 轮询；视频面板 sticky；**主画面人体框 F/R 大字身份行**（PIL 文泉驿中文渲染，best_sim 无阈值新方法在 face/reid_recognizer，达阈值绿/未达橙，每 15 帧刷新）。注意：`door-control.component.css` 是 GBK/NEL 编码，Edit 工具不可写，样式改动一律在文件末尾追加纯 ASCII 覆盖规则 |
+| v4.24 | **陌生人宽限回溯**：陌生人事件挂 `track["stranger_pending"]`，每 5 帧纯缓存重试（人脸投票≥0.42 / ReID 按方向 0.65/0.55），命中即 `update_access_record_identity` + 改卡片事件对象 + 高分自举；硬上限 60s，随 track 删除结束。track_timeout 2→3s。卡片 fusion/source/score 冻结。**发现并治理 systemd/start.sh 双管冲突**：hik_control.service 看门狗每 ~35s 抢启导致 Address already in use 刷屏，部署脚本重启改 `systemctl restart hik_control`。**待观察**：等真实陌生人跨越验证 `回溯定身份` 打印与 is_stranger 1→0 修正 |
+| v4.23 | **修复面板主码流卡顿**：RTSP 读取/处理双线程拆分（`rtsp_reader_loop` 全速排空 socket 只留最新帧，`rtsp_process_loop` 追不上丢帧）。根因：单线程 1440p 双路 JPEG 编码+检测 66ms/帧 > 40ms 预算 → UDP 丢包花屏、每 ~3 分钟断流重连。**附带发现：v4.20 全帧 pose 采集因 `frame_count % pose_sample_interval == 3`（interval=1 恒假）从未生效，线上 gait 关键点采集实际一直停用**，启用前需先修这个条件（如改 `== 0`）并重新评估处理线程负载 |
 | v4.17 | **ReID 微调模型上线**：现网 sbs_r50_ibn.onnx 是坏件（与真模型 cos≈-0.09），替换为官方权重+351 张人工标注微调版（同事件 rank-1 10.9%→78.3%，闭集 84.3%） |
 | v4.18 | ReID 图库治理：去重阈值独立 0.65→0.58；reid 自举存真实质量分 |
 | v4.19 | 新增「监督训练」页 `/supervised`：NVR 回放直读+三模态大字标注+样本关联；抑制 Werkzeug GET 日志 |
@@ -41,6 +57,7 @@
 - `backend/skeleton_gait.py` 已重写为官方预处理（KNN 补齐→髋部居中+身高缩放→sigma=8 骨/关节双通道→对齐裁剪）
 - 实测：**同人 0.89-0.985 vs 跨人 0.93-0.95 仍重叠**——高位俯视下步态信号物理性弱
 - 图库 6 条旧坏样本已删（v4.21 前坏预处理产物）
+- **注意**：v4.20 起线上 pose/gait 关键点采集因取模条件 bug 实际未运行（v4.23 已记录），图库只能靠监督页关联积累
 - **待办**：攒数据后微调（见第 6 节）
 
 ### 人脸（稳定主力）
@@ -63,8 +80,8 @@
 
 ## 6. 待办与方向（优先级排序）
 
-1. **观察明天生产表现**：新 ReID 模型的自举积累、监督页关联流程、GPU 负载（YOLO-pose 全帧）
-2. **步态微调**（条件：每人 ≥5 条序列后再启动）：
+1. **观察 v4.23 后生产表现**：面板卡顿应已消除（重启后 6 分钟 0 断流 0 解码错误，MJPEG ~20fps）；ReID 自举积累、监督页关联流程
+2. **步态微调**（条件：每人 ≥5 条序列后再启动；启用前必须先修 pose 采集条件 bug，见 v4.23）：
    - 收集：监督页回放每天顺手关联 2-3 人（卡片 gait n≥20 即可入库）
    - 先冻结 backbone 只调头部小试，用 eval 看同/跨人分布是否拉开；不承诺上限（俯视信号弱）
 3. 可选优化：`pose_sample_interval` 若 GPU 吃紧可降 1→2；reid 阈值观察误识后可微调
