@@ -50,3 +50,7 @@ backend/models/*.pth
 backend/models/*.pt
 backend/yolov8n-seg.pt
 date/
+
+# 归档增量状态与日志（本机运行产物，勿入库）
+deploy/archive_state.json
+deploy/archive_backup.log

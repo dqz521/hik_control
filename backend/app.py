@@ -1404,6 +1404,9 @@ def associate_body_crop():
             person_id, emb,
             det_score=0.0,
             source="manual",
+            # v4.28: 回链裁剪图，DB 样本可溯源到 reid_crops 照片
+            # （注意 reid_crops 磁盘上限 1w 张，超限清理后链接会失效）
+            photo_path=f"data/reid_crops/{crop_id}",
             sample_type="reid",
         )
 

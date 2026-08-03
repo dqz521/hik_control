@@ -84,6 +84,7 @@ correlator      = VerificationCorrelator(door_capture=door_capture, face_recogni
 
 | 版本 | 日期 | 关键变更 |
 |---|---|---|
+| v4.28 | 08-04 | **photo_path 回链 + SMB 每日归档**：手动关联（/api/reid/associate）与跨越自举的 reid 样本写入 photo_path，DB 行可溯源「人+时间+方向+向量+图片」（自举存 `data/reid_samples/cross_*`，人脸失败时复用 `cross_body_*`；同一事件 ≤5 条共用一张）；reid_samples/reid_crops 磁盘上限均 20w 张。新增 `deploy/archive_backup.py`：Windows 任务计划 `hik_archive_backup` 每天 03:00 把 DB 全量（sqlite 在线备份，滚动留 30 份）+ reid 向量增量 npz + reid_crops/reid_samples 照片增量归档到 `\\192.168.0.200\ai_agent\hik_archive\`，增量状态 `deploy/archive_state.json`。季节数据集用法见 `按季节收集模型+微调模式实施方案.md` |
 | v4.27 | 08-03 | **正背配对数据集开工**：reid 自举样本来源按跨越方向标注 `auto_cross_enter`/`auto_cross_exit`（跨越+回溯两处自举都标，face/pose/gait 不变），`person_db` 配额判定改 startswith 兼容（仍走 auto 20 槽）；`reid_crops` 磁盘上限 1k→1w。为残差翻译器（正面 emb→背面 emb）攒训练配对，方案见 `残差翻译器9月30日部署.md`（配对组≥500、覆盖≥12 人后开工） |
 | v4.25.3 | 08-03 | **sticky 视频修复**：`.dashboard` 原 `height:100%`+`max-height:calc(100vh-130px)` 把 grid 锁死在首屏高，sticky 视频滚一屏后随 grid 滚走（用户看到"只剩半截"）；末尾追加覆盖 `height:auto;min-height:100%;max-height:none` 修复。Playwright 无头浏览器实测：主滚动容器 `main.main-content` 下滚 284px 后 `.panel-left` 钉在视口 y=109 不动 |
 | v4.26 | 08-03 | **ReID 全窗口加权投票**：票数制（票数优先平票比 sim，高分单票输低分多票）→ 加权制（每条样本 sim≥阈值按 sim 累加，总分高者胜平分比最高单分），投票窗口从最后 30 条扩到全缓冲（80 条），跨越瞬间与回溯共用 `_reid_weighted_vote`；**ReID 来源记录复审改判**：回溯 watch 从仅陌生人扩展到 reid 来源事件（人脸来源不挂，最强模态不被背影推翻），轨迹存活期全窗口重投，挑战者总分 ≥现身份×1.15 且 +0.3、连续 2 轮同一挑战者领先才改判（UPDATE 记录+卡片+轨迹身份+高分自举），解决出门跨越瞬间样本最差（刚转身）定错名字永不修正的问题 |

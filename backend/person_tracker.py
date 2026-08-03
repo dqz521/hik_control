@@ -741,6 +741,35 @@ class PersonTracker:
             except Exception as e:
                 print(f"[Tracker] 人体框头像回退异常: {e}")
 
+        # ReID 样本照片（v4.28）：给自举入库的 reid 向量留可回溯的人体裁剪图，
+        # photo_path 写入 face_samples，支撑季节微调数据集按图溯源。
+        # 头像回退已存全身照则直接复用，否则单独裁剪存 data/reid_samples/
+        reid_photo_path = None
+        if original_frame is not None:
+            try:
+                if face_photo_path and "cross_body_" in face_photo_path:
+                    reid_photo_path = face_photo_path
+                else:
+                    x, y, bw, bh = track["bbox"]
+                    sx, sy = self._scale_x, self._scale_y
+                    x1 = max(0, int(x * sx))
+                    y1 = max(0, int(y * sy))
+                    x2 = min(original_frame.shape[1], int((x + bw) * sx))
+                    y2 = min(original_frame.shape[0], int((y + bh) * sy))
+                    if x2 > x1 and y2 > y1:
+                        crop = original_frame[y1:y2, x1:x2]
+                        _, body_jpeg = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 85])
+                        ts = now.strftime("%Y%m%d_%H%M%S")
+                        fname = f"cross_{tid}_{direction}_{ts}.jpg"
+                        fdir = os.path.join(os.path.dirname(__file__), "data", "reid_samples")
+                        os.makedirs(fdir, exist_ok=True)
+                        with open(os.path.join(fdir, fname), "wb") as f:
+                            f.write(body_jpeg.tobytes())
+                        reid_photo_path = f"data/reid_samples/{fname}"
+                        self._cap_reid_sample_photos(fdir)
+            except Exception as e:
+                print(f"[Tracker] ReID样本照片保存异常: {e}")
+
         # best-of-N 投票：票数优先，平票比最高相似度
         if candidates and self.face_recognizer is not None:
             votes = {}  # person_id -> [(sim, name), ...]
@@ -879,7 +908,8 @@ class PersonTracker:
                 self._harvest_track_samples(
                     person_id, tid,
                     best_embedding if face_confirmed else None,
-                    best_det, face_photo_path, direction)
+                    best_det, face_photo_path, direction,
+                    reid_photo_path=reid_photo_path)
 
             gait_harvest_ok = False
             if (person_id is not None and direction == "enter"
@@ -1125,8 +1155,20 @@ class PersonTracker:
                 best_emb if face_confirmed else None,
                 best_det, None, p.get("direction"))
 
+    _REID_SAMPLE_PHOTO_KEEP = 200000  # reid_samples 照片磁盘上限（v4.28）
+
+    def _cap_reid_sample_photos(self, fdir):
+        """reid_samples 目录照片超上限时按文件名（时间序）删最旧"""
+        try:
+            files = sorted(os.listdir(fdir))
+            excess = len(files) - self._REID_SAMPLE_PHOTO_KEEP
+            for old in files[:max(0, excess)]:
+                os.remove(os.path.join(fdir, old))
+        except Exception:
+            pass
+
     def _harvest_track_samples(self, person_id, tid, face_emb, face_det, photo_path,
-                               direction=None):
+                               direction=None, reid_photo_path=None):
         """跨越事件身份确认后，立即把人脸 + ReID + Pose 签名写入图库（替代原门禁绑定自举）
 
         防污染护栏：
@@ -1165,7 +1207,10 @@ class PersonTracker:
                     quality = m[2] if m else 0.5
                     if person_db.store_sample_dedup(
                             person_id, emb, det_score=quality,
-                            source=reid_source, sample_type="reid"):
+                            source=reid_source, sample_type="reid",
+                            # v4.28: 回链事件时人体裁剪图（同一事件 ≤5 条共用一张，
+                            # 均来自同一 track 同一穿着，近似可溯源）
+                            photo_path=reid_photo_path):
                         added += 1
                     if added >= 5:
                         break
