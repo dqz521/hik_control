@@ -1,14 +1,13 @@
-# 下次对话上下文交接（2026-08-04 凌晨）
+# 下次对话上下文交接（2026-08-06 下午）
 
-> 本文档用于下次会话快速恢复上下文。最后更新：v4.28 收工。
+> 本文档用于下次会话快速恢复上下文。最后更新：v4.29 收工。
 
-## 0. 本次会话（08-04 凌晨）新增事实
+## 0. 本次会话（08-06 下午）新增事实
 
-- v4.28 已部署：associate 接口与跨越自举 reid 样本写 photo_path（自举存 `data/reid_samples/cross_*`，同一事件 ≤5 条共用一张图；人脸失败复用 `cross_body_*`）；reid_samples/reid_crops 上限均 20w 张
-- **每日归档已上线**：`deploy/archive_backup.py` 由 Windows 任务计划 `hik_archive_backup` 每天 03:00 运行，归档到 SMB `\\192.168.0.200\ai_agent\hik_archive\`（ai_reader/aaaAAA111）= DB 全量（滚动 30 份）+ reid 向量增量 npz + 照片增量；增量状态 `deploy/archive_state.json`、日志 `deploy/archive_backup.log`；首跑实测 10s（DB 2.7MB + 向量 240 条 + 照片 307 张）
-- 季节数据集方案已定稿：`按季节收集模型+微调模式实施方案.md`（季节感知图库→同季配对翻译器→ReID 季节微调，按成本排序；季节微调数据起点=今天，此前样本无图）
-- **待观察**：真实跨越后 `data/reid_samples/` 落图 + `face_samples.photo_path` 写入；03:00 定时任务首跑日志
-- 上一会话遗留仍有效：v4.25.3 sticky 缓存需 Ctrl+F5；reid 样本无时间老化、淘汰只看 det_score；翻译器方案见 `残差翻译器9月30日部署.md`
+- v4.29 已部署：门禁候选抓拍照片每日清理（`door_capture.py` 启动+每小时清理 `data/captures/cap_*` 超 24h 旧照，剔除失效候选人防裂图）；门禁取流页候选人网格滚动修复（根因 `.candidate-grid` 缺 `min-height:0`，flex 子项被内容撑高 overflow 失效）+ 青色细滚动条；ReID 关联页 `.crop-grid` 限高 `calc(100vh-150px)` 内部滚动 + 紫色细滚动条
+- **Git 改推公司内部 Gitea**：群辉 NAS（192.168.0.200）Gitea 1.27.1，仓库 `dqz521/hik_control`（私有，已建）；remote `gitea` = `ssh://git@192.168.0.200:223/dqz521/hik_control.git`，本机 `~/.ssh/id_rsa.pub` 已登记（win-52dqz）；`通道识别` upstream 已指向 gitea，`git push` 直达；三分支（通道识别/main/9画面+回放乱了版）已全推。**QuickConnect HTTPS 方式 push 不稳定（401 重试后间歇 404），推送只走内网 SSH**；连接细节见 `C:\crestron\coding\gittea\Gitea连接指南.md`
+- **待观察**：日志 `[DoorCap] 候选照片清理:` 每日清理效果（首跑已打印 1 次）；页面滚动条需 Ctrl+F5 强刷确认
+- 上一会话遗留仍有效：v4.25.3 sticky 缓存需 Ctrl+F5；reid 样本无时间老化、淘汰只看 det_score；翻译器方案见 `残差翻译器9月30日部署.md`；pose 采集条件 bug（`% pose_sample_interval == 3` 恒假）未修，启用步态微调前必须处理
 
 ## 1. 环境与部署
 
@@ -27,10 +26,11 @@
 - **NVR**：192.168.0.29（admin/asdASD321），track 301=CH3 前台；回放 URL `rtsp://.../Streaming/tracks/301?starttime=YYYYMMDDTHHMMSSZ&endtime=...`，下载慢于实时（5 分钟片需 6-12 分钟），用 `timeout -s INT` 让 ffmpeg 优雅退出保 moov
 - **GitHub 加速**：`https://gh-proxy.com/<原URL>`（直连 ~57KB/s，加速后 ~700KB/s）
 
-## 2. 当前版本线（git 分支：通道识别）
+## 2. 当前版本线（git 分支：通道识别，remote gitea=内网 SSH 推送）
 
 | 版本 | 内容 |
 |---|---|
+| v4.29 | **候选照片每日清理 + 页面滚动条**：门禁候选抓拍 `data/captures/cap_*` 超 24h 自动删（启动+每小时，同步剔除失效候选人）；候选人网格滚动修复（`.candidate-grid` 补 `min-height:0`）；ReID 关联页 `.crop-grid` 限高内部滚动；两处细滚动条样式 |
 | v4.28 | **photo_path 回链 + SMB 每日归档**：associate 接口与跨越自举的 reid 样本写 photo_path（自举存 `data/reid_samples/cross_*`，上限 20w；reid_crops 上限同步提到 20w）；`deploy/archive_backup.py` 每天 03:00（任务计划 `hik_archive_backup`）把 DB 全量+reid 向量增量 npz+照片增量归档到 `\\192.168.0.200\ai_agent\hik_archive\`（ai_reader），增量状态 `deploy/archive_state.json`。季节数据集用法见 `按季节收集模型+微调模式实施方案.md`。**待观察**：真实跨越后 data/reid_samples 是否落图、face_samples.photo_path 是否写入 |
 | v4.26 | **ReID 加权投票+复审改判**：票数制→全窗口（80 条）加权制（Σ sim 高者胜，`_reid_weighted_vote` 跨越/回溯共用）；回溯 watch 扩到 reid 来源事件（`stranger_pending` 记录含 person_id/flip_pid/flip_count），挑战者总分≥现身份×1.15 且+0.3、连续 2 轮领先才改判（`_review_reid_record`→`_apply_retro_identity`）；人脸来源事件不挂复审。**待观察**：真实改判案例（日志 `回溯改判: A->B total=x vs y`）、加权制下出门误识率变化 |
 | v4.27 | **正背配对数据集开工**：reid 自举样本来源按方向标注 `auto_cross_enter`/`auto_cross_exit`（跨越+回溯两处自举都标，face/pose/gait 不变）；`person_db.py` 配额判定改 startswith 兼容；`reid_crops` 磁盘上限 1k→1w。目的：攒残差翻译器（正面 emb→背面 emb）训练配对集，**完整部署方案见 `残差翻译器9月30日部署.md`**，预定样本攒够（配对组≥500、覆盖≥12 人，约 9 月底）后按该文档开工 |
@@ -99,6 +99,7 @@
 
 ## 8. 本次会话关键产出文件
 
-- 后端改动：`app.py`（associate 填 photo_path）、`person_tracker.py`（`_create_event` 存 reid_samples 裁剪图、`_harvest_track_samples` 加 reid_photo_path、`_cap_reid_sample_photos` 上限 20w）
-- 新增：`deploy/archive_backup.py`（SMB 归档）、`deploy/archive_state.json`（增量状态，勿删）、`按季节收集模型+微调模式实施方案.md`
-- 文档：README 版本记录 v4.28、本文件
+- 后端改动：`backend/door_capture.py`（`_cleanup_old_captures` 每日清理 cap_* 超 24h + 剔除失效候选人，`start()`/取流主循环挂钩）
+- 前端改动：`door-stream.component.css`（candidate-grid min-height:0 + 滚动条）、`reid-link.component.css`（crop-grid 限高滚动 + 滚动条）
+- Git：Gitea 仓库 `dqz521/hik_control` 建立、SSH remote 配置、公钥登记（无新增文件，纯配置）
+- 文档：README 版本记录 v4.29 + 运行注意事项第 7 条（Git 仓库说明）、本文件

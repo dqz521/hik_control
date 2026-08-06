@@ -680,4 +680,5 @@ python deploy/check_dep.py          # 远程状态检查
 4. **数据目录**：`backend/data/` 含数据库与人脸照片，删除前备份。
 5. **门线调参**：集中在 `PersonTracker.__init__()`，改后用 Debug `door` 面板验证绘制与判定区域一致。
 6. **端口**：以 `app.py` 的 10110 为准；`DEPLOY.md`/`DEPLOY_UBUNTU.md` 中的 5000 为历史版本。
+7. **Git 仓库**：内部 Gitea（群辉 NAS）为日常推送目标——remote `gitea` = `ssh://git@192.168.0.200:223/dqz521/hik_control.git`（SSH 公钥已登记，分支 `通道识别` upstream 指向它，`git push` 直达）；GitHub `origin` 保留为备份。注意：QuickConnect 中继的 HTTPS 方式 git push 不稳定（401 重试后间歇 404），克隆/网页浏览没问题，推送一律走内网 SSH。
 7. **步态模型依赖**：`backend/models/opengait/utils.py` 与 `einops` 为 SkeletonGait 推理必需；部署时需确认 `skeletongait_grew.pt`（~761MB）已上传。
