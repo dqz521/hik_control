@@ -18,6 +18,10 @@ import person_db
 
 CAPTURE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "captures")
 
+# 候选抓拍照片保留时长（秒）：候选照片每天清理，超过 24h 的旧照片自动删除
+CAPTURE_RETENTION_SEC = 24 * 3600
+_CAPTURE_CLEANUP_INTERVAL = 3600  # 每小时检查一次
+
 
 class DoorCapture:
     """DS-K1T341M 门禁设备取流 + 自动人脸抓拍"""
@@ -55,6 +59,8 @@ class DoorCapture:
         if self._thread and self._thread.is_alive():
             return
         self._running = True
+        self._last_cleanup = 0
+        self._cleanup_old_captures()
         self._thread = threading.Thread(target=self._capture_loop, daemon=True)
         self._thread.start()
         print(f"[DoorCap] 门禁取流线程已启动 → {self._cfg['ip']}")
@@ -90,6 +96,9 @@ class DoorCapture:
                         print("[DoorCap] 读取失败，重连...")
                         break
 
+                    if time.time() - self._last_cleanup > _CAPTURE_CLEANUP_INTERVAL:
+                        self._cleanup_old_captures()
+
                     frame_count += 1
                     # 每2帧存1帧（门禁设备帧率不高）
                     if frame_count % 2 != 0:
@@ -112,6 +121,37 @@ class DoorCapture:
                 self._connected = False
             if self._running:
                 time.sleep(10)
+
+    def _cleanup_old_captures(self):
+        """每天清理旧候选抓拍照片：删除超过 24h 的 cap_*.jpg，并剔除失效候选人"""
+        self._last_cleanup = time.time()
+        cutoff = self._last_cleanup - CAPTURE_RETENTION_SEC
+        deleted = 0
+        try:
+            for fname in os.listdir(CAPTURE_DIR):
+                if not fname.startswith("cap_"):
+                    continue
+                fpath = os.path.join(CAPTURE_DIR, fname)
+                try:
+                    if os.path.getmtime(fpath) < cutoff:
+                        os.remove(fpath)
+                        deleted += 1
+                except OSError:
+                    continue
+        except OSError:
+            return
+        # 剔除照片已被删除（或不存在）的候选人，避免页面出现裂图
+        backend_dir = os.path.dirname(os.path.dirname(CAPTURE_DIR))  # .../backend
+        with self._candidates_lock:
+            before = len(self._candidates)
+            self._candidates = [
+                c for c in self._candidates
+                if os.path.exists(os.path.join(
+                    backend_dir, c["photo_path"].replace("/", os.sep)))
+            ]
+            dropped = before - len(self._candidates)
+        if deleted or dropped:
+            print(f"[DoorCap] 候选照片清理: 删除 {deleted} 张旧照片, 剔除 {dropped} 条候选人")
 
     def _try_capture(self, frame):
         """尝试从帧中抓拍人脸

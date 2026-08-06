@@ -84,6 +84,7 @@ correlator      = VerificationCorrelator(door_capture=door_capture, face_recogni
 
 | 版本 | 日期 | 关键变更 |
 |---|---|---|
+| v4.29 | 08-06 | **候选抓拍照片每日清理 + 页面滚动条**：`door_capture.py` 启动时+每小时清理 `data/captures/cap_*` 中超过 24h 的候选照片，并剔除照片已删除的内存候选人（防裂图）；门禁取流页候选人网格修复不滚动（`.candidate-grid` 缺 `min-height:0`，flex 子项被内容撑高导致 overflow 失效）+ 青色细滚动条样式；ReID 关联页 `.crop-grid` 限高 `calc(100vh-150px)` 内部滚动 + 紫色细滚动条样式 |
 | v4.28 | 08-04 | **photo_path 回链 + SMB 每日归档**：手动关联（/api/reid/associate）与跨越自举的 reid 样本写入 photo_path，DB 行可溯源「人+时间+方向+向量+图片」（自举存 `data/reid_samples/cross_*`，人脸失败时复用 `cross_body_*`；同一事件 ≤5 条共用一张）；reid_samples/reid_crops 磁盘上限均 20w 张。新增 `deploy/archive_backup.py`：Windows 任务计划 `hik_archive_backup` 每天 03:00 把 DB 全量（sqlite 在线备份，滚动留 30 份）+ reid 向量增量 npz + reid_crops/reid_samples 照片增量归档到 `\\192.168.0.200\ai_agent\hik_archive\`，增量状态 `deploy/archive_state.json`。季节数据集用法见 `按季节收集模型+微调模式实施方案.md` |
 | v4.27 | 08-03 | **正背配对数据集开工**：reid 自举样本来源按跨越方向标注 `auto_cross_enter`/`auto_cross_exit`（跨越+回溯两处自举都标，face/pose/gait 不变），`person_db` 配额判定改 startswith 兼容（仍走 auto 20 槽）；`reid_crops` 磁盘上限 1k→1w。为残差翻译器（正面 emb→背面 emb）攒训练配对，方案见 `残差翻译器9月30日部署.md`（配对组≥500、覆盖≥12 人后开工） |
 | v4.25.3 | 08-03 | **sticky 视频修复**：`.dashboard` 原 `height:100%`+`max-height:calc(100vh-130px)` 把 grid 锁死在首屏高，sticky 视频滚一屏后随 grid 滚走（用户看到"只剩半截"）；末尾追加覆盖 `height:auto;min-height:100%;max-height:none` 修复。Playwright 无头浏览器实测：主滚动容器 `main.main-content` 下滚 284px 后 `.panel-left` 钉在视口 y=109 不动 |

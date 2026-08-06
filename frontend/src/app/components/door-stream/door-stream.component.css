@@ -158,11 +158,34 @@
 
 .candidate-grid {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(0,204,255,0.35) transparent;
   display: grid;
   grid-template-columns: repeat(4, 1fr);
+  grid-auto-rows: min-content;
   gap: 8px;
   padding: 4px 0;
+  padding-right: 6px;
+}
+
+.candidate-grid::-webkit-scrollbar {
+  width: 8px;
+}
+
+.candidate-grid::-webkit-scrollbar-track {
+  background: rgba(0,136,255,0.04);
+  border-radius: 4px;
+}
+
+.candidate-grid::-webkit-scrollbar-thumb {
+  background: rgba(0,204,255,0.25);
+  border-radius: 4px;
+}
+
+.candidate-grid::-webkit-scrollbar-thumb:hover {
+  background: rgba(0,204,255,0.45);
 }
 
 .candidate-card {
