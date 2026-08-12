@@ -1,0 +1,2 @@
+# 防止 Windows 检出把 shell 脚本转成 CRLF（服务器端执行会坏）
+*.sh text eol=lf
