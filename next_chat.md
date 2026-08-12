@@ -1,8 +1,18 @@
-# 下次对话上下文交接（2026-08-06 下午）
+# 下次对话上下文交接（2026-08-12 晚上）
 
-> 本文档用于下次会话快速恢复上下文。最后更新：v4.29 收工。
+> 本文档用于下次会话快速恢复上下文。最后更新：v4.29 收工 + 08-12 GPU 掉 CPU 事故排查修复。
 
-## 0. 本次会话（08-06 下午）新增事实
+## 0. 本次会话（08-12 晚上）新增事实
+
+- **GPU 掉 CPU 事故（已修复 + 加启动预热保护）**：8-11 宿主异常掉电重启后，容器每次**冷启动的第一个 CUDA 客户端初始化必失败**（torch `CUDA unknown error`）→ YOLO/pose/ReID 全回退 CPU → 主码流掉帧 + 开门截图抓不到人 + 容器 load 10+（6 核）。8-12 14:40 有人从 PVE 控制台手动 vzreboot 了 202（`root@pam`，14:38 还开过 203 console），又踩中同一个坑
+  - 判断依据：历次启动日志 YOLO 从 `(cuda:0)` 变 `(cpu)`（8-11 16:55 冷启动首次出现）；nvidia-smi 显存 9MiB 无进程；宿主 93% 空闲、内存 17GB 富余——**不是宿主资源问题**
+  - 背景：宿主驱动 7-20 用 .run 从 535 升到 **595.84**，容器内仍残留 535 用户态工具（nvidia-smi/persistenced），开机刷 `NVRM: API mismatch (535 vs 595)`；8-01 那次停电（`last` 标 crash）后 GPU 一切正常，8-11 掉电重启后才开始翻车
+- **修复**：`hik_control.service` 加 `ExecStartPre=-/bin/bash /opt/hik_control/warmup_cuda.sh`（全新 python 进程重试 CUDA 初始化 6 次×5s，超时不阻塞启动）+ `TimeoutStartSec=240`，原单元备份 `/etc/systemd/system/hik_control.service.bak_warmup`；本机 `deploy/warmup_cuda.sh` + `deploy/apply_warmup.py`（幂等，可重跑）。重启后验证：`[warmup] CUDA ready (attempt 1)`、四模型全 `(cuda:0)`/`(CUDAExecutionProvider)`、显存 1701MiB、load 回落
+- **SSH 变更**：202 的 root 密码 `aaaAAA111` **已失效**，SSH 改走本机 `~/.ssh` 密钥（paramiko `look_for_keys=True`）；PVE 宿主 192.168.1.3 root 仍用密码 `aaaAAA111`（本机密钥未登记）
+- **环境变化（08-12 现状）**：CT 200 (Ollama)/201 (Dify) 已停机；新增 **CT 203 (ragflow)** 运行中；202 容器内还跑着 **open_webui (:8080)**；宿主 GPU 现仅 202 使用
+- **待办遗留**：① 清理容器内 535 遗留 nvidia 工具/nvidia-persistenced（API mismatch 噪音源，进一步降冷启动失败率）② 8-11 掉电前宿主刷 `CIFS STATUS_LOGON_FAILURE`——确认 v4.28 每日归档（`\\192.168.0.200\ai_agent\hik_archive\`，ai_reader）是否仍成功（看 `deploy/archive_backup.log`）
+
+## 0b. 历史会话（08-06 下午）新增事实
 
 - v4.29 已部署：门禁候选抓拍照片每日清理（`door_capture.py` 启动+每小时清理 `data/captures/cap_*` 超 24h 旧照，剔除失效候选人防裂图）；门禁取流页候选人网格滚动修复（根因 `.candidate-grid` 缺 `min-height:0`，flex 子项被内容撑高 overflow 失效）+ 青色细滚动条；ReID 关联页 `.crop-grid` 限高 `calc(100vh-150px)` 内部滚动 + 紫色细滚动条
 - **Git 改推公司内部 Gitea**：群辉 NAS（192.168.0.200）Gitea 1.27.1，仓库 `dqz521/hik_control`（私有，已建）；remote `gitea` = `ssh://git@192.168.0.200:223/dqz521/hik_control.git`，本机 `~/.ssh/id_rsa.pub` 已登记（win-52dqz）；`通道识别` upstream 已指向 gitea，`git push` 直达；三分支（通道识别/main/9画面+回放乱了版）已全推。**QuickConnect HTTPS 方式 push 不稳定（401 重试后间歇 404），推送只走内网 SSH**；连接细节见 `C:\crestron\coding\gittea\Gitea连接指南.md`
@@ -12,14 +22,16 @@
 ## 1. 环境与部署
 
 - **项目根**：`C:\crestron\coding\hik_control`（Windows 本机，无 torch；`py` 可用，`python` 命令在 Git Bash 中是坏的商店占位符）
-- **生产服务器**：`root@192.168.0.77` / `aaaAAA111`，路径 `/opt/hik_control/`
+- **生产服务器**：`root@192.168.0.77`，**密码 `aaaAAA111` 已失效（08-12 起），SSH 走本机 `~/.ssh` 密钥**，路径 `/opt/hik_control/`
   - 后端 venv：`/opt/hik_control/backend/.venv/bin/python3`
   - 启动：已由 systemd 托管（见下方部署节），`start.sh` 仅由 service 单元内部调用，勿手动执行
   - 日志：`/opt/hik_control/logs/backend.log`
   - DB：`/opt/hik_control/backend/data/personnel.db`（备份在同目录 `.bak_*`）
   - GPU：RTX 4060 Ti 8GB；torch 2.13、torchreid 0.2.5、onnxruntime-gpu 1.23.2
+  - **GPU 环境（08-12）**：宿主 PVE 192.168.1.3 驱动 595.84（7-20 .run 升级），容器残留 535 用户态工具待清理；**冷启动 CUDA 首客户端必失败坑**，已加 `ExecStartPre` 预热脚本 `warmup_cuda.sh` 兜底（详见第 0 节）
 - **部署**：本机 `py deploy/sync_ct202.py`（后端文件清单在脚本内硬编码）→ 健康检查 `py deploy/check_dep.py`
-  - **重启已改 systemd（v4.24）**：`systemctl restart hik_control`。服务单元 `/etc/systemd/system/hik_control.service`（Restart=always 看门狗，日志 append 到 backend.log）。**不要再用 pkill+start.sh**——会与 systemd 自动重启竞争产生双实例抢 10110 端口
+  - **重启已改 systemd（v4.24）**：`systemctl restart hik_control`。服务单元 `/etc/systemd/system/hik_control.service`（Restart=always 看门狗，日志 append 到 backend.log，ExecStartPre 带 CUDA 预热，TimeoutStartSec=240）。**不要再用 pkill+start.sh**——会与 systemd 自动重启竞争产生双实例抢 10110 端口
+  - **容器重启后必须验证 GPU 恢复**：日志有 `[warmup] CUDA ready` + 各模型 `(cuda:0)`/`(CUDAExecutionProvider)`，nvidia-smi 显存 ≥1.7GB；只 systemctl 重启服务（不重启容器）无此风险
   - stdout 有块缓冲（systemd 未设 PYTHONUNBUFFERED），日志打印会延迟几分钟出现，功能不受影响
 - **快速上传单文件**：paramiko/scp 脚本模式见 `deploy/upload_labeled.py`
 - **pkill 坑**：远程命令含进程名时 `pkill -f` 会自杀 ssh，必须用 `'[x]xx'` 括号写法
@@ -30,6 +42,7 @@
 
 | 版本 | 内容 |
 |---|---|
+| (08-12 ops) | **GPU 冷启动预热保护**：`hik_control.service` 加 `ExecStartPre=/opt/hik_control/warmup_cuda.sh`（新进程重试 CUDA 初始化 6 次）+ `TimeoutStartSec=240`，治 8-11 掉电后冷启动 CUDA 首客户端必失败、推理全回退 CPU 的坑；详见第 0 节 |
 | v4.29 | **候选照片每日清理 + 页面滚动条**：门禁候选抓拍 `data/captures/cap_*` 超 24h 自动删（启动+每小时，同步剔除失效候选人）；候选人网格滚动修复（`.candidate-grid` 补 `min-height:0`）；ReID 关联页 `.crop-grid` 限高内部滚动；两处细滚动条样式 |
 | v4.28 | **photo_path 回链 + SMB 每日归档**：associate 接口与跨越自举的 reid 样本写 photo_path（自举存 `data/reid_samples/cross_*`，上限 20w；reid_crops 上限同步提到 20w）；`deploy/archive_backup.py` 每天 03:00（任务计划 `hik_archive_backup`）把 DB 全量+reid 向量增量 npz+照片增量归档到 `\\192.168.0.200\ai_agent\hik_archive\`（ai_reader），增量状态 `deploy/archive_state.json`。季节数据集用法见 `按季节收集模型+微调模式实施方案.md`。**待观察**：真实跨越后 data/reid_samples 是否落图、face_samples.photo_path 是否写入 |
 | v4.26 | **ReID 加权投票+复审改判**：票数制→全窗口（80 条）加权制（Σ sim 高者胜，`_reid_weighted_vote` 跨越/回溯共用）；回溯 watch 扩到 reid 来源事件（`stranger_pending` 记录含 person_id/flip_pid/flip_count），挑战者总分≥现身份×1.15 且+0.3、连续 2 轮领先才改判（`_review_reid_record`→`_apply_retro_identity`）；人脸来源事件不挂复审。**待观察**：真实改判案例（日志 `回溯改判: A->B total=x vs y`）、加权制下出门误识率变化 |
@@ -86,6 +99,8 @@
    - 收集：监督页回放每天顺手关联 2-3 人（卡片 gait n≥20 即可入库）
    - 先冻结 backbone 只调头部小试，用 eval 看同/跨人分布是否拉开；不承诺上限（俯视信号弱）
 3. 可选优化：`pose_sample_interval` 若 GPU 吃紧可降 1→2；reid 阈值观察误识后可微调
+4. **清理容器内 535 遗留 nvidia 工具/nvidia-persistenced**（08-12 排查遗留）：开机 `NVRM API mismatch` 噪音源，清理后可进一步降低冷启动 CUDA 失败概率
+5. **确认宿主→NAS 的 SMB 凭据**（08-12 排查遗留）：8-11 掉电前宿主刷 `CIFS STATUS_LOGON_FAILURE`，检查 `deploy/archive_backup.log` 确认 v4.28 每日归档是否仍正常
 
 ## 7. 踩坑速查（详见 README「八、踩坑记录」11 条）
 
@@ -96,9 +111,11 @@
 5. torch 2.x dynamo 导出 ONNX 拆外部权重文件，需合并
 6. 第三方模型预处理必须逐行对齐官方（步态热力图事件）
 7. 小数据训练先验证划分不泄漏、先跑官方基线对照
+8. **LXC 冷启动 CUDA 首客户端必失败**（08-12 发现，8-11 掉电后必现）：服务启动即回退 CPU，主码流掉帧+抓不到人。已用 `ExecStartPre` 预热脚本兜底；容器重启后按第 1 节方法验证 GPU 恢复。若日志仍见 `(cpu)`，手动再 `systemctl restart hik_control` 一次即可（新进程初始化正常）
 
 ## 8. 本次会话关键产出文件
 
+- **08-12 会话**：`deploy/warmup_cuda.sh`（CUDA 冷启动预热，服务器 `/opt/hik_control/warmup_cuda.sh`）、`deploy/apply_warmup.py`（幂等部署脚本）、`deploy/diag_perf.py`（宿主+容器一键诊断，只读）；服务单元改动见第 0 节，备份 `.bak_warmup`
 - 后端改动：`backend/door_capture.py`（`_cleanup_old_captures` 每日清理 cap_* 超 24h + 剔除失效候选人，`start()`/取流主循环挂钩）
 - 前端改动：`door-stream.component.css`（candidate-grid min-height:0 + 滚动条）、`reid-link.component.css`（crop-grid 限高滚动 + 滚动条）
 - Git：Gitea 仓库 `dqz521/hik_control` 建立、SSH remote 配置、公钥登记（无新增文件，纯配置）
