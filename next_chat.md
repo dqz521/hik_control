@@ -1,8 +1,23 @@
-# 下次对话上下文交接（2026-08-12 晚上）
+# 下次对话上下文交接（2026-12-23 中午）
 
-> 本文档用于下次会话快速恢复上下文。最后更新：v4.29 收工 + 08-12 GPU 掉 CPU 事故排查修复。
+> 本文档用于下次会话快速恢复上下文。最后更新：**v4.30**（帧率暴跌/开门截图抓不到人 — 慢 SQL 修复，已部署验证）+ 服务器 IP 变更至 **192.168.0.95**。
 
-## 0. 本次会话（08-12 晚上）新增事实
+## 0a. 本次会话（12-23 中午）新增事实
+
+- **服务器换了 IP**：旧 `192.168.0.77` 已不可达，现在是 **`root@192.168.0.95`**（hostname `hik-gpu`，Ubuntu 22.04.5，6 核 / 12GB / RTX 4060 Ti 8GB），SSH 仍走本机 `~/.ssh/id_rsa` 密钥（密码方式已失效）。服务文档/旧脚本里出现的 `.77` 都要按 `.95` 替换
+- **本机 git 仓库落后于线上**：线上代码比本地仓库新（多了 `backend/hik_isapi.py` 的 `HikISAPIClient`、`face_recognizer.runtime_info`、`perform_door_action` 统一开门/关门/WebSocket 等）。**已在本次提交里把线上基线整份同步回本地仓库**，后续改动请先 `deploy/` 下载对账，别再拿旧本地文件直接覆盖
+- **帧率暴跌 + 开门截图抓不到人（v4.30 已修复并部署）**：本次根因**不是** 08-12 的 GPU 冷启动回退 CPU（`[warmup] CUDA ready (attempt 1)`、四模型 `cuda:0`/`CUDAExecutionProvider` 全程正常、显存 1.8~2.5GB），而是 **SQLite 慢查询把帧处理线程拖死**：
+  - `rtsp_process_loop` 每帧顺序调 `overlay_hud() → person_db.get_inside_count() → get_currently_inside()`，该 SQL 用相关子查询 + `NOT EXISTS`，在 `access_records` 9946 行（陌生人 `person_id IS NULL` 3354 行）下单次 **1.44~1.47s** → 处理线程 ~1.5s/帧（≈0.7fps），GPU 利用率长期 0~2%，于是开门瞬间快照抓不到人（10:53~11:22 的 `open_*.jpg` 全 person=0）
+  - 另有一处：每帧无条件对 1440p 帧 `cv2.imencode(q=85)`（实测 ~31ms/帧），只为给开门截图用
+  - **修复 1**：`get_currently_inside()` 改窗口函数 `ROW_NUMBER() OVER (PARTITION BY COALESCE(person_id, person_name||'_stranger') ORDER BY id DESC)` 取每组最大 id、保留 `direction='enter'`；逐 id 校验与旧实现完全一致（1401 行差集 0），耗时 **1.47s → 0.014s**（~100x）
+  - **修复 2**：`overlay_hud` 的 INSIDE 人数加 5s TTL 缓存（`_get_inside_count_cached`），不再每帧查库
+  - **修复 3**：`rtsp_process_loop` 去掉每帧 raw JPEG 编码；`record_door_event(frame)` 改为**开门边沿**才即时编码当前原始帧（此时 frame 尚未叠加 HUD/人体框），`rtsp_raw_jpeg` 标废弃
+  - **部署**（`py deploy/deploy_v430.py`，11:31:45 重启 MainPID=278109）验证：`/api/camera/live` 20s 内 361 次更新 **≈18fps**（修复前 ~0.7fps）；`/api/personnel/inside` 1.46s → **0.023s**；新开门快照 `open_20261223_113254.jpg` YOLO 检出 person=1 (conf 0.90) 且 ReID body crop 正常生成；`/api/health` device=cuda
+  - **排查工具**：容器内已装 `py-spy`（`/opt/hik_control/backend/.venv/bin/py-spy dump --pid <pid>` 后 grep `rtsp_process_loop` 栈段，不支持 `--thread-id`）；`/proc/<pid>/task/*/stat` 线程 CPU 采样可定位 100% CPU 的线程
+  - 历史误判提醒：日志里 `AssertionError: write() before start_response`（Werkzeug，MJPEG/Socket.IO 客户端断开）与 ONNX `pthread_setaffinity_np failed` 都是既有无害噪音，别当成故障
+- **待查的独立问题（非本次修复范围）**：门禁设备 **`192.168.1.110` ISAPI HTTP 8s 超时**（`[HIK] deviceInfo 检查失败 => curl 错误 28`、`/api/health` 里 `door_device.connected=false`、`/api/door/verifications` `listener_connected:false`），但 ping 正常、RTSP 554 取流正常、`[DoorCap] connected=true`。**手动开门/关门、设备验证轮询会失败**，需单独排查（设备端 HTTP 服务/端口/Digest 认证/防火墙？）
+
+## 0. 历史会话（08-12 晚上）新增事实
 
 - **GPU 掉 CPU 事故（已修复 + 加启动预热保护）**：8-11 宿主异常掉电重启后，容器每次**冷启动的第一个 CUDA 客户端初始化必失败**（torch `CUDA unknown error`）→ YOLO/pose/ReID 全回退 CPU → 主码流掉帧 + 开门截图抓不到人 + 容器 load 10+（6 核）。8-12 14:40 有人从 PVE 控制台手动 vzreboot 了 202（`root@pam`，14:38 还开过 203 console），又踩中同一个坑
   - 判断依据：历次启动日志 YOLO 从 `(cuda:0)` 变 `(cpu)`（8-11 16:55 冷启动首次出现）；nvidia-smi 显存 9MiB 无进程；宿主 93% 空闲、内存 17GB 富余——**不是宿主资源问题**
@@ -22,7 +37,7 @@
 ## 1. 环境与部署
 
 - **项目根**：`C:\crestron\coding\hik_control`（Windows 本机，无 torch；`py` 可用，`python` 命令在 Git Bash 中是坏的商店占位符）
-- **生产服务器**：`root@192.168.0.77`，**密码 `aaaAAA111` 已失效（08-12 起），SSH 走本机 `~/.ssh` 密钥**，路径 `/opt/hik_control/`
+- **生产服务器**：`root@192.168.0.95`（hostname `hik-gpu`，**2026-12 由 `192.168.0.77` 变更而来**，`.77` 已不可达），**root 密码方式已失效，SSH 走本机 `C:\Users\52dqz\.ssh\id_rsa` 密钥**（`look_for_keys=True` / paramiko `key_filename`），路径 `/opt/hik_control/`
   - 后端 venv：`/opt/hik_control/backend/.venv/bin/python3`
   - 启动：已由 systemd 托管（见下方部署节），`start.sh` 仅由 service 单元内部调用，勿手动执行
   - 日志：`/opt/hik_control/logs/backend.log`
@@ -42,6 +57,7 @@
 
 | 版本 | 内容 |
 |---|---|
+| **v4.30** | **修帧率暴跌/开门截图抓不到人（慢 SQL 拖死帧处理线程，12-23）**：`get_currently_inside()` 改窗口函数（1.47s→0.014s）、`overlay_hud` INSIDE 人数 5s TTL 缓存、去掉每帧 raw JPEG 编码改开门边沿按需编码；同步线上基线（`hik_isapi.py`、`runtime_info`、`perform_door_action`）。详见第 0a 节。**遗留**：门禁设备 `192.168.1.110` ISAPI HTTP 8s 超时未解 |
 | (08-12 ops) | **GPU 冷启动预热保护**：`hik_control.service` 加 `ExecStartPre=/opt/hik_control/warmup_cuda.sh`（新进程重试 CUDA 初始化 6 次）+ `TimeoutStartSec=240`，治 8-11 掉电后冷启动 CUDA 首客户端必失败、推理全回退 CPU 的坑；详见第 0 节 |
 | v4.29 | **候选照片每日清理 + 页面滚动条**：门禁候选抓拍 `data/captures/cap_*` 超 24h 自动删（启动+每小时，同步剔除失效候选人）；候选人网格滚动修复（`.candidate-grid` 补 `min-height:0`）；ReID 关联页 `.crop-grid` 限高内部滚动；两处细滚动条样式 |
 | v4.28 | **photo_path 回链 + SMB 每日归档**：associate 接口与跨越自举的 reid 样本写 photo_path（自举存 `data/reid_samples/cross_*`，上限 20w；reid_crops 上限同步提到 20w）；`deploy/archive_backup.py` 每天 03:00（任务计划 `hik_archive_backup`）把 DB 全量+reid 向量增量 npz+照片增量归档到 `\\192.168.0.200\ai_agent\hik_archive\`（ai_reader），增量状态 `deploy/archive_state.json`。季节数据集用法见 `按季节收集模型+微调模式实施方案.md`。**待观察**：真实跨越后 data/reid_samples 是否落图、face_samples.photo_path 是否写入 |

@@ -84,6 +84,7 @@ correlator      = VerificationCorrelator(door_capture=door_capture, face_recogni
 
 | 版本 | 日期 | 关键变更 |
 |---|---|---|
+| v4.30 | 12-23 | **修帧率暴跌/开门截图抓不到人（慢 SQL 拖死帧处理线程）**：`overlay_hud()` 每帧调 `person_db.get_inside_count()`，该 SQL 在 `access_records` ~1 万行下耗时 1.47s/次 → 处理线程 1.5s/帧(≈0.7fps)、GPU 长期 0~2%、开门瞬间快照抓不到人。`get_currently_inside()` 改窗口函数 `ROW_NUMBER()` 分组取最新（语义逐 id 校验一致，1.47s→0.014s）；`overlay_hud` INSIDE 人数加 5s TTL 缓存；去掉每帧 1440p raw JPEG 编码(~31ms/帧)，`record_door_event(frame)` 改开门边沿按需编码。部署后 ≈18fps、新开门快照正常检出人。**另同步线上基线**：新增 `backend/hik_isapi.py`（`HikISAPIClient`：curl Digest 控制门禁 + deviceInfo 检查）、`face_recognizer.runtime_info`、`perform_door_action` 统一开门/关门/WebSocket、照片缺失返回 404 |
 | v4.29 | 08-06 | **候选抓拍照片每日清理 + 页面滚动条**：`door_capture.py` 启动时+每小时清理 `data/captures/cap_*` 中超过 24h 的候选照片，并剔除照片已删除的内存候选人（防裂图）；门禁取流页候选人网格修复不滚动（`.candidate-grid` 缺 `min-height:0`，flex 子项被内容撑高导致 overflow 失效）+ 青色细滚动条样式；ReID 关联页 `.crop-grid` 限高 `calc(100vh-150px)` 内部滚动 + 紫色细滚动条样式 |
 | v4.28 | 08-04 | **photo_path 回链 + SMB 每日归档**：手动关联（/api/reid/associate）与跨越自举的 reid 样本写入 photo_path，DB 行可溯源「人+时间+方向+向量+图片」（自举存 `data/reid_samples/cross_*`，人脸失败时复用 `cross_body_*`；同一事件 ≤5 条共用一张）；reid_samples/reid_crops 磁盘上限均 20w 张。新增 `deploy/archive_backup.py`：Windows 任务计划 `hik_archive_backup` 每天 03:00 把 DB 全量（sqlite 在线备份，滚动留 30 份）+ reid 向量增量 npz + reid_crops/reid_samples 照片增量归档到 `\\192.168.0.200\ai_agent\hik_archive\`，增量状态 `deploy/archive_state.json`。季节数据集用法见 `按季节收集模型+微调模式实施方案.md` |
 | v4.27 | 08-03 | **正背配对数据集开工**：reid 自举样本来源按跨越方向标注 `auto_cross_enter`/`auto_cross_exit`（跨越+回溯两处自举都标，face/pose/gait 不变），`person_db` 配额判定改 startswith 兼容（仍走 auto 20 槽）；`reid_crops` 磁盘上限 1k→1w。为残差翻译器（正面 emb→背面 emb）攒训练配对，方案见 `残差翻译器9月30日部署.md`（配对组≥500、覆盖≥12 人后开工） |
@@ -182,7 +183,7 @@ dedup_report.json       ← 各阶段统计报告
 **网页版**：Flask :10111（`deploy/label_tool.py` + `label_tool.html`）
 ```bash
 /opt/hik_control/backend/.venv/bin/python3 /opt/hik_control/deploy/label_tool.py
-# 浏览器 http://192.168.0.77:10111
+# 浏览器 http://192.168.0.95:10111（服务器 2026-12 由 .77 变更而来）
 ```
 - 点图选中 → 数字键 1-9 / 点人名分配 → 自动跳下一个
 - 已标注模式：查看人员图片 + 批量勾选删除
