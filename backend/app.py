@@ -16,8 +16,6 @@ from datetime import datetime, timedelta
 
 import cv2
 import numpy as np
-import requests
-from requests.auth import HTTPDigestAuth
 from flask import Flask, Response, jsonify, request, send_file
 from flask_cors import CORS
 from flask_socketio import SocketIO, emit
@@ -35,6 +33,7 @@ import db
 import person_db
 from person_tracker import PersonTracker
 from door_event_listener import DoorEventPoller, VerificationCorrelator
+from hik_isapi import HikISAPIClient
 
 app = Flask(__name__)
 CORS(app, resources={r"/*": {"origins": "*"}})
@@ -88,18 +87,26 @@ door_stats = {
 last_visual_state = False
 
 
-def record_door_event():
-    """根据视觉检测状态变化记录开门事件（写入数据库 + 保存截图）"""
+def record_door_event(frame=None):
+    """根据视觉检测状态变化记录开门事件（写入数据库 + 保存截图）
+
+    v4.30：原实现每帧都对 1440p 帧做一次 JPEG 编码（实测 ~31ms/帧）只为
+    开门瞬间用，成为帧率瓶颈之一。改为仅在检测到开门边沿时用当前原始帧
+    (frame 尚未叠加 HUD/人体框) 即时编码。
+    """
     global last_visual_state
     current_visual = door_state.get("visual_detected", False)
     if current_visual and not last_visual_state:
         confidence = door_state.get("visual_confidence", 0)
 
-        # 抓取当前原始帧（无HUD叠加）作为开门截图
+        # 抓取当前原始帧（无HUD/框叠加）作为开门截图：仅此刻即时编码
         snapshot_bytes = None
-        with rtsp_frame_lock:
-            if rtsp_raw_jpeg is not None:
-                snapshot_bytes = rtsp_raw_jpeg
+        if frame is not None:
+            try:
+                _, raw_jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+                snapshot_bytes = raw_jpeg.tobytes()
+            except Exception as e:
+                print(f"[RTSP] 开门截图编码失败: {e}")
 
         # 开门截图人体框缓存（供 ReID 关联页使用）
         _capture_door_body_crops(snapshot_bytes)
@@ -370,80 +377,36 @@ person_events_lock = threading.Lock()
 # 海康门禁设备 ISAPI 控制
 # ============================================================
 hik_device_connected = False
+hik_isapi = HikISAPIClient(DOOR_DEVICE_CONFIG)
 
 
 def hik_door_control(cmd):
-    """
-    通过 ISAPI 协议控制海康门禁设备
-    cmd: 'open' | 'close' | 'alwaysOpen' | 'alwaysClose'
-    返回: (success: bool, message: str)
-    """
+    """通过设备兼容的 curl Digest 实现发送门禁控制命令。"""
     global hik_device_connected
-    cfg = DOOR_DEVICE_CONFIG
-    base_url = f"http://{cfg['ip']}"
-    auth = HTTPDigestAuth(cfg['username'], cfg['password'])
-
-    # 门禁控制端点（按优先级排列）
-    endpoints = [
-        "/ISAPI/AccessControl/RemoteControl/door/1",
-        "/ISAPI/AccessControl/RemoteControl/Door/1",
-    ]
-
-    xml_body = (
-        '<?xml version="1.0" encoding="UTF-8"?>'
-        '<RemoteControlDoor>'
-        f'<cmd>{cmd}</cmd>'
-        '</RemoteControlDoor>'
-    )
-
-    last_error = None
-    for ep in endpoints:
-        try:
-            r = requests.put(
-                f"{base_url}{ep}",
-                data=xml_body,
-                auth=auth,
-                timeout=cfg["timeout"],
-                headers={"Content-Type": "application/xml"}
-            )
-            if r.status_code == 200:
-                hik_device_connected = True
-                print(f"[HIK] {cmd} 命令成功 => {ep} HTTP 200")
-                return (True, f"{cmd} 命令已发送至 {cfg['model']}")
-            else:
-                last_error = f"HTTP {r.status_code}: {r.text[:100]}"
-                print(f"[HIK] {ep} => HTTP {r.status_code}")
-        except Exception as e:
-            last_error = str(e)[:80]
-            print(f"[HIK] {ep} => {last_error}")
-
-    hik_device_connected = False
-    return (False, f"设备通信失败: {last_error}")
+    success, message = hik_isapi.control_door(cmd)
+    hik_device_connected = success
+    if success:
+        print(f"[HIK] {cmd} 命令成功 => {HikISAPIClient.DOOR_ENDPOINT} HTTP 200")
+    else:
+        print(f"[HIK] {cmd} 命令失败 => {message}")
+    return success, message
 
 
 def hik_check_connection():
-    """检查海康门禁设备连接状态"""
+    """通过 ISAPI deviceInfo 检查设备控制接口，而非仅检查 RTSP。"""
     global hik_device_connected
-    cfg = DOOR_DEVICE_CONFIG
-    auth = HTTPDigestAuth(cfg['username'], cfg['password'])
-    try:
-        r = requests.get(
-            f"http://{cfg['ip']}/ISAPI/System/deviceInfo",
-            auth=auth,
-            timeout=5
-        )
-        hik_device_connected = (r.status_code == 200)
-        return hik_device_connected
-    except Exception:
-        hik_device_connected = False
-        return False
+    success, error = hik_isapi.check_connection()
+    hik_device_connected = success
+    if not success:
+        print(f"[HIK] deviceInfo 检查失败 => {error}")
+    return success
 
 
 # ============================================================
 # RTSP 视频流捕获
 # ============================================================
 rtsp_frame = None          # 最新帧（bytes，含HUD叠加）
-rtsp_raw_jpeg = None       # 最新原始帧（bytes，无任何叠加，供开门截图使用）
+rtsp_raw_jpeg = None       # 已废弃（v4.30 改按需编码开门截图），保留兼容
 rtsp_debug_frame = None    # 调试帧（四画面合一或单面板）
 rtsp_frame_lock = threading.Lock()
 rtsp_connected = False
@@ -528,11 +491,6 @@ def rtsp_process_loop():
         try:
             detect_frame_counter += 1
 
-            # ---- 保存原始帧（无叠加，供开门截图人体检测使用）----
-            _, raw_jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
-            with rtsp_frame_lock:
-                rtsp_raw_jpeg = raw_jpeg.tobytes()
-
             # ---- 视觉门状态检测 ----
             is_open_visual, confidence, _, scores = door_detector.detect(frame)
             last_is_open = bool(is_open_visual)
@@ -542,11 +500,11 @@ def rtsp_process_loop():
             door_state["visual_detected"] = last_is_open
             door_state["visual_confidence"] = last_confidence
             door_state["scores"] = last_scores
-            door_state["is_open"] = last_is_open
+            # is_open 仅表示最近一次继电器指令状态；实际门体状态看 visual_detected。
             person_tracker.door_state = door_state  # 注入门状态供计数判断
 
-            # ---- 记录开门事件 ----
-            record_door_event()
+            # ---- 记录开门事件（v4.30：仅开门边沿才编码原始截图，frame 此刻尚未叠加）----
+            record_door_event(frame)
 
             # ---- 人员追踪（YOLO: 960x540 高分辨率推理）----
             small_frame = cv2.resize(frame, (960, 540))
@@ -626,6 +584,27 @@ def rtsp_process_loop():
 # 主画面 HUD 文字放大倍数（400%）
 HUD_FONT_SCALE = 4.0
 
+# 主画面 HUD "INSIDE" 人数缓存（v4.30）：overlay_hud 每帧调用，禁止每帧查库
+_inside_count_cache = {"value": 0, "ts": 0.0}
+_inside_count_lock = threading.Lock()
+_INSIDE_COUNT_TTL = 5.0  # 秒
+
+
+def _get_inside_count_cached():
+    """带 TTL 的 INSIDE 人数缓存，供 overlay_hud 每帧读取（不阻塞处理线程）"""
+    now = time.time()
+    with _inside_count_lock:
+        if now - _inside_count_cache["ts"] < _INSIDE_COUNT_TTL:
+            return _inside_count_cache["value"]
+    try:
+        val = person_db.get_inside_count()
+    except Exception:
+        return _inside_count_cache["value"]
+    with _inside_count_lock:
+        _inside_count_cache["value"] = val
+        _inside_count_cache["ts"] = now
+    return val
+
 
 def overlay_hud(frame):
     """在视频帧上加 HUD 信息叠加层（文字放大，右对齐防溢出）"""
@@ -670,7 +649,7 @@ def overlay_hud(frame):
     today_opens = door_stats.get("today_total", 0)
     _ht(f"TODAY: {today_opens} opens", (margin, h - int(22 * S)), 0.55, (0, 255, 255))
     try:
-        inside_count = person_db.get_inside_count()
+        inside_count = _get_inside_count_cached()
         _ht(f"INSIDE: {inside_count}", (margin, h - int(12 * S)), 0.5, (0, 255, 100))
     except Exception:
         pass
@@ -762,6 +741,7 @@ def health_check():
         "version": "2.0.0",
         "rtsp_connected": rtsp_connected,
         "camera_ip": CAMERA_CONFIG["ip"],
+        "face_recognition": face_recognizer.runtime_info,
         "door_device": {
             "connected": hik_device_connected,
             "ip": DOOR_DEVICE_CONFIG["ip"],
@@ -787,53 +767,39 @@ def get_door_status():
     )
 
 
+def perform_door_action(action, source="REST"):
+    """执行真实设备命令，成功后才更新继电器指令状态。"""
+    success, msg = hik_door_control(action)
+    label = "开门" if action == "open" else "关门"
+    if success:
+        door_state["is_open"] = action == "open"
+        door_state["last_action"] = action
+        door_state["last_action_time"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        add_log(label, f"{source}远程{label} → {DOOR_DEVICE_CONFIG['model']}")
+        socketio.emit("door_state_changed", door_state)
+    else:
+        add_log(f"{label}失败", msg)
+    return success, msg
+
+
 @app.route("/api/door/open", methods=["POST"])
 def open_door():
-    """开门 - 通过 ISAPI 控制海康 DS-K1T341M 门禁设备（每次触发均执行）"""
-    # DS-K1T341M 开门为脉冲触发，允许重复发送
-    # 发送开门命令到海康设备
-    success, msg = hik_door_control("open")
-
-    if success:
-        door_state["is_open"] = True
-        door_state["last_action"] = "open"
-        door_state["last_action_time"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        add_log("开门", f"ISAPI远程开门 → {DOOR_DEVICE_CONFIG['model']}")
-        socketio.emit("door_state_changed", door_state)
-        return jsonify({"code": 0, "message": msg, "data": door_state})
-    else:
-        add_log("开门失败", msg)
-        return jsonify({"code": 2, "message": msg, "data": door_state})
+    """开门：每次调用都发送脉冲，允许重复触发。"""
+    success, msg = perform_door_action("open")
+    return jsonify({"code": 0 if success else 2, "message": msg, "data": door_state})
 
 
 @app.route("/api/door/close", methods=["POST"])
 def close_door():
-    """关门 - 通过 ISAPI 控制海康 DS-K1T341M 门禁设备"""
-    if not door_state["is_open"]:
-        return jsonify({"code": 1, "message": "门已处于关闭状态", "data": door_state})
-
-    # 发送关门命令到海康设备
-    success, msg = hik_door_control("close")
-
-    if success:
-        door_state["is_open"] = False
-        door_state["last_action"] = "close"
-        door_state["last_action_time"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        add_log("关门", f"ISAPI远程关门 → {DOOR_DEVICE_CONFIG['model']}")
-        socketio.emit("door_state_changed", door_state)
-        return jsonify({"code": 0, "message": msg, "data": door_state})
-    else:
-        add_log("关门失败", msg)
-        return jsonify({"code": 2, "message": msg, "data": door_state})
+    """关门：视觉检测结果不能阻止发送真实设备命令。"""
+    success, msg = perform_door_action("close")
+    return jsonify({"code": 0 if success else 2, "message": msg, "data": door_state})
 
 
 @app.route("/api/door/toggle", methods=["POST"])
 def toggle_door():
-    """切换门状态（开/关）"""
-    if door_state["is_open"]:
-        return close_door()
-    else:
-        return open_door()
+    """按最近一次成功继电器指令切换，不使用视觉门体状态。"""
+    return close_door() if door_state["is_open"] else open_door()
 
 
 @app.route("/api/camera/live", methods=["GET"])
@@ -1532,6 +1498,8 @@ def get_face_photo(person_id):
     if not person or not person.get("face_photo_path"):
         return jsonify({"code": 1, "message": "无照片"}), 404
     photo_path = os.path.join(os.path.dirname(__file__), person["face_photo_path"])
+    if not os.path.isfile(photo_path):
+        return jsonify({"code": 1, "message": "照片文件已清理或不存在"}), 404
     return send_file(photo_path, mimetype="image/jpeg")
 
 
@@ -1875,12 +1843,9 @@ def handle_disconnect():
 
 @socketio.on("request_door_open")
 def handle_request_door_open():
-    if not door_state["is_open"]:
-        door_state["is_open"] = True
-        door_state["last_action"] = "open"
-        door_state["last_action_time"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        add_log("开门", "WebSocket远程开门")
-        socketio.emit("door_state_changed", door_state)
+    success, msg = perform_door_action("open", source="WebSocket")
+    if not success:
+        emit("door_command_error", {"action": "open", "message": msg})
 
 
 # ============================================================

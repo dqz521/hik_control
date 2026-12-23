@@ -26,6 +26,24 @@ def _pick_providers():
     return ["CPUExecutionProvider"]
 
 
+def _active_providers(face_app):
+    """读取 InsightFace 各 ONNX 会话的实际 provider，而非请求值。"""
+    models = list(getattr(face_app, "models", {}).values())
+    det_model = getattr(face_app, "det_model", None)
+    if det_model is not None and all(det_model is not model for model in models):
+        models.append(det_model)
+    providers = set()
+    for model in models:
+        session = getattr(model, "session", None)
+        if session is None or not hasattr(session, "get_providers"):
+            continue
+        try:
+            providers.update(session.get_providers())
+        except Exception:
+            continue
+    return sorted(providers)
+
+
 class FaceRecognizer:
     def __init__(self):
         self._app = None
@@ -34,6 +52,8 @@ class FaceRecognizer:
         self._gallery_ts = 0
         self._gallery_ttl = 30
         self._ready = False
+        self._requested_providers = []
+        self._active_providers = []
 
     def _ensure_model(self):
         if self._app is not None:
@@ -50,8 +70,11 @@ class FaceRecognizer:
                 )
                 app.prepare(ctx_id=0, det_size=(320, 320), det_thresh=0.3)
                 self._app = app
+                self._requested_providers = providers
+                self._active_providers = _active_providers(app)
                 self._ready = True
-                print(f"[FaceRec] InsightFace buffalo_l 模型加载成功 ({providers[0]})")
+                actual = ",".join(self._active_providers) or "未知"
+                print(f"[FaceRec] InsightFace buffalo_l 模型加载成功 (实际 providers: {actual})")
                 return True
             except Exception as e:
                 print(f"[FaceRec] 模型加载失败: {e}")
@@ -60,6 +83,16 @@ class FaceRecognizer:
     @property
     def ready(self):
         return self._ready
+
+    @property
+    def runtime_info(self):
+        active = list(self._active_providers)
+        return {
+            "ready": self._ready,
+            "requested_providers": list(self._requested_providers),
+            "active_providers": active,
+            "device": "cuda" if "CUDAExecutionProvider" in active else "cpu" if active else "unknown",
+        }
 
     def invalidate_gallery(self):
         """样本入库后调用，使下次 match 立即重建图库（不等 30s TTL）"""
